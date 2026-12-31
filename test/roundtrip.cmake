@@ -22,13 +22,17 @@ function(same first second)
     endif()
 endfunction()
 
-# Several blocks of text that is neither trivially repetitive nor incompressible
-string(RANDOM LENGTH 40000 RANDOM_SEED 1 noise)
+# 64 blocks of 32K. A zlib-ng stream that is reset and given a dictionary hashes the dictionary's end
+# (YZW) together with a leftover byte, the first of the block it compressed before. If that is X, it
+# loses the older match for the phrase, so output would depend on which thread compressed what.
+set(phrase "YZWXabcdefghijklmnop")
+string(RANDOM LENGTH 16000 RANDOM_SEED 1 ALPHABET "abcdefghijklmnopqrstuvwxyz" noise1)
+string(RANDOM LENGTH 16723 RANDOM_SEED 2 ALPHABET "abcdefghijklmnopqrstuvwxyz" noise2)
 set(text "")
-foreach(i RANGE 1 80)
-    math(EXPR start "(${i} * 7919) % 20000")
-    string(SUBSTRING "${noise}" ${start} 20000 piece)
-    string(APPEND text "${i} ${piece} ${piece}\n")
+foreach(i RANGE 1 32)
+    foreach(first X Q)
+        string(APPEND text "${first} ${phrase}${noise1}${phrase}${noise2}YZW")
+    endforeach()
 endforeach()
 file(WRITE ${WORK}/empty "")
 file(WRITE ${WORK}/byte "x")
@@ -43,6 +47,18 @@ foreach(name empty byte blocks)
             run(ok ${name}.gz ${name}.out ${tool} -dc)
             same(${name} ${name}.out)
         endforeach()
+    endforeach()
+endforeach()
+
+# Output must not depend on the number of threads
+foreach(mode "" --no-index)
+    set(options -b 32 ${mode})
+    run(ok blocks serial.gz ${PINGZ} ${options} -p 1)
+    run(ok serial.gz blocks.out ${PINGZ} -d)
+    same(blocks blocks.out)
+    foreach(threads 2 14)
+        run(ok blocks threads.gz ${PINGZ} ${options} -p ${threads})
+        same(serial.gz threads.gz)
     endforeach()
 endforeach()
 

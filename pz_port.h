@@ -6,6 +6,8 @@
 #ifndef PZ_PORT_H_
 #define PZ_PORT_H_
 
+#include <stdint.h>
+
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
@@ -15,6 +17,7 @@
 #  define SET_BINARY_MODE(file) _setmode(_fileno(file), _O_BINARY)
 #else
 #  include <pthread.h>
+#  include <unistd.h>
 #  define SET_BINARY_MODE(file) ((void)(file))
 #endif
 
@@ -27,6 +30,7 @@ typedef CONDITION_VARIABLE pz_cond;
 typedef unsigned pz_thread_ret;
 #define PZ_THREAD_CALL __stdcall
 
+static inline int32_t pz_num_processors(void) { return (int32_t)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS); }
 static inline int pz_thread_create(pz_thread *thread, pz_thread_ret (PZ_THREAD_CALL *func)(void *), void *arg) {
     *thread = (HANDLE)_beginthreadex(NULL, 0, func, arg, 0, NULL);
     return *thread == NULL;
@@ -51,6 +55,7 @@ typedef pthread_cond_t pz_cond;
 typedef void *pz_thread_ret;
 #define PZ_THREAD_CALL
 
+static inline int32_t pz_num_processors(void) { return (int32_t)sysconf(_SC_NPROCESSORS_ONLN); }
 static inline int pz_thread_create(pz_thread *thread, pz_thread_ret (*func)(void *), void *arg) {
     return pthread_create(thread, NULL, func, arg);
 }
