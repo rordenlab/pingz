@@ -14,11 +14,13 @@ typedef struct pz_ring_s {
     pz_cond can_read;
     pz_cond can_work;
     pz_cond can_write;
+    pz_cond can_link;
     char *done;             /* for each element, whether a worker has finished it */
     uint64_t size;
     uint64_t published;     /* number of jobs read, started and released so far */
     uint64_t started;
     uint64_t released;
+    uint64_t linked;        /* number of jobs that know what they need from the job before them */
     int finished;           /* no more jobs will be published */
     int failed;
 } pz_ring;
@@ -41,6 +43,11 @@ void pz_ring_finish(pz_ring *ring);
 /* Worker: get the next job. Returns 0 if there are no more. */
 int pz_ring_start(pz_ring *ring, uint64_t *number);
 void pz_ring_done(pz_ring *ring, uint64_t number);
+
+/* Pass data from each job to the next, in order. Returns 0 if a job has no
+ * data yet: with wait, only if the ring has failed. */
+void pz_ring_link(pz_ring *ring);
+int pz_ring_wait_link(pz_ring *ring, uint64_t number, int wait);
 
 /* Writer: wait for the next job in order. Returns 0 if there are no more. */
 int pz_ring_wait_done(pz_ring *ring, uint64_t *number);

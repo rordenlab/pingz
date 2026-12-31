@@ -18,10 +18,12 @@ int pz_ring_init(pz_ring *ring, uint64_t size) {
     pz_cond_init(&ring->can_read);
     pz_cond_init(&ring->can_work);
     pz_cond_init(&ring->can_write);
+    pz_cond_init(&ring->can_link);
     return 0;
 }
 
 void pz_ring_destroy(pz_ring *ring) {
+    pz_cond_destroy(&ring->can_link);
     pz_cond_destroy(&ring->can_write);
     pz_cond_destroy(&ring->can_work);
     pz_cond_destroy(&ring->can_read);
@@ -32,6 +34,7 @@ void pz_ring_destroy(pz_ring *ring) {
 void pz_ring_fail(pz_ring *ring) {
     pz_mutex_lock(&ring->mutex);
     ring->failed = 1;
+    pz_cond_broadcast(&ring->can_link);
     pz_cond_broadcast(&ring->can_read);
     pz_cond_broadcast(&ring->can_work);
     pz_cond_broadcast(&ring->can_write);
@@ -94,6 +97,22 @@ void pz_ring_done(pz_ring *ring, uint64_t number) {
     if (number == ring->released)
         pz_cond_signal(&ring->can_write);
     pz_mutex_unlock(&ring->mutex);
+}
+
+void pz_ring_link(pz_ring *ring) {
+    pz_mutex_lock(&ring->mutex);
+    ring->linked++;
+    pz_cond_broadcast(&ring->can_link);
+    pz_mutex_unlock(&ring->mutex);
+}
+
+int pz_ring_wait_link(pz_ring *ring, uint64_t number, int wait) {
+    pz_mutex_lock(&ring->mutex);
+    while (wait && ring->linked <= number && !ring->failed)
+        pz_cond_wait(&ring->can_link, &ring->mutex);
+    int ready = ring->linked > number && !ring->failed;
+    pz_mutex_unlock(&ring->mutex);
+    return ready;
 }
 
 int pz_ring_wait_done(pz_ring *ring, uint64_t *number) {

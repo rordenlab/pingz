@@ -54,13 +54,20 @@ endforeach()
 foreach(mode "" --no-index)
     set(options -b 32 ${mode})
     run(ok blocks serial.gz ${PINGZ} ${options} -p 1)
-    run(ok serial.gz blocks.out ${PINGZ} -d)
+    run(ok serial.gz blocks.out ${PINGZ} -d -p 8)
     same(blocks blocks.out)
     foreach(threads 2 14)
         run(ok blocks threads.gz ${PINGZ} ${options} -p ${threads})
         same(serial.gz threads.gz)
     endforeach()
 endforeach()
+
+# Blocks that refer to all parts of the block before them, which threads decompress without knowing it
+string(RANDOM LENGTH 600000 RANDOM_SEED 3 ALPHABET "abcd" letters)
+file(WRITE ${WORK}/letters "${letters}")
+run(ok letters letters.gz ${PINGZ} --no-index)
+run(ok letters.gz letters.out ${PINGZ} -d -p 8)
+same(letters letters.out)
 
 # Stored data that contains markers must not be cut there
 run(ok blocks marked.gz ${PINGZ} -b 32)
