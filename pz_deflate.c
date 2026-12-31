@@ -45,6 +45,7 @@ typedef struct pz_deflater_s {
     size_t out_size;
     uint32_t crc;           /* crc and total are only used by the thread that writes */
     uint64_t total;
+    uint64_t out_total;
     pz_ring ring;           /* only used with more than one thread */
 } pz_deflater;
 
@@ -147,6 +148,21 @@ static int compress_job(const pz_deflater *state, zng_stream *strm, pz_job *job,
     return 0;
 }
 
+static int add_to_index(pz_index *index, uint64_t compressed, uint64_t original) {
+    if (index->num_blocks == index->max_blocks) {
+        size_t max_blocks = index->max_blocks ? 2 * index->max_blocks : 256;
+        uint64_t *offsets = realloc(index->offsets, 2 * max_blocks * sizeof(*offsets));
+        if (offsets == NULL)
+            return pz_error("out of memory");
+        index->offsets = offsets;
+        index->max_blocks = max_blocks;
+    }
+    index->offsets[2 * index->num_blocks] = compressed;
+    index->offsets[2 * index->num_blocks + 1] = original;
+    index->num_blocks++;
+    return 0;
+}
+
 /* ===========================================================================
  * Write a job, with the gzip header before the first and the trailer after the last
  */
@@ -159,14 +175,22 @@ static int write_job(pz_deflater *state, const pz_job *job, int first) {
             header.first_block = (uint32_t)job->in_len;
             header.block_size = state->opts->block_size;
         }
-        pz_write_header(fout, &header, state->opts->level);
+        state->out_total = pz_write_header(fout, &header, state->opts->level);
     }
+    pz_index *index = state->opts->index;
+    if (index != NULL && add_to_index(index, state->out_total, state->total))
+        return -1;
+    state->out_total += job->out_len;
     fwrite(job->out, 1, job->out_len, fout);
     state->crc = zng_crc32_combine(state->crc, job->crc, (z_off64_t)job->in_len);
     state->total += job->in_len;
     if (job->last) {
         pz_put_le(fout, state->crc, 4);
-        pz_put_le(fout, (uint32_t)state->total, 4);
+        pz_put_le(fout, state->total, 4);
+        if (index != NULL) {
+            index->compressed_size = state->out_total + 8;
+            index->original_size = state->total;
+        }
     }
     return ferror(fout) ? pz_error("write error") : 0;
 }

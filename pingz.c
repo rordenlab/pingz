@@ -14,6 +14,9 @@
 #include "pz_port.h"
 
 #define EXIT_USAGE 64
+/* Options without a short form */
+#define INDEX 1
+#define NO_INDEX 2
 
 const char *pz_input_name;
 int pz_verbosity = 1;
@@ -24,8 +27,8 @@ static const struct {
 } long_options[] = {
     {"alias", 'A'}, {"ascii", 'a'}, {"best", '9'}, {"blocksize", 'b'}, {"comment", 'C'},
     {"decompress", 'd'}, {"fast", '1'}, {"first", 'F'}, {"force", 'f'}, {"help", 'h'}, {"huffman", 'H'},
-    {"independent", 'i'}, {"iterations", 'I'}, {"keep", 'k'}, {"license", 'L'}, {"list", 'l'},
-    {"maxsplits", 'J'}, {"name", 'N'}, {"no-index", 'x'}, {"no-name", 'n'},
+    {"independent", 'i'}, {"index", INDEX}, {"iterations", 'I'}, {"keep", 'k'}, {"license", 'L'}, {"list", 'l'},
+    {"maxsplits", 'J'}, {"name", 'N'}, {"no-index", NO_INDEX}, {"no-name", 'n'},
     {"no-time", 'm'}, {"oneblock", 'O'}, {"processes", 'p'}, {"quiet", 'q'}, {"recursive", 'r'}, {"rle", 'U'},
     {"rsyncable", 'R'}, {"silent", 'q'}, {"stdout", 'c'}, {"suffix", 'S'}, {"synchronous", 'Y'}, {"test", 't'},
     {"time", 'M'}, {"to-stdout", 'c'}, {"uncompress", 'd'}, {"verbose", 'v'}, {"version", 'V'}, {"zip", 'K'},
@@ -45,6 +48,7 @@ static void show_help(void) {
            "  -H, --huffman        : only use Huffman coding\n"
            "  -i, --independent    : blocks that can be decompressed alone (default)\n"
            "      --no-index       : slightly smaller output that cannot be decompressed in parallel\n"
+           "      --index[=file]   : also write an index for indexed_gzip and rapidgzip, by default to name.gzidx\n"
            "  -k, --keep           : keep input files\n"
            "  -l, --list           : list compressed files\n"
            "  -L, --license        : show the license\n"
@@ -154,7 +158,8 @@ static void set_option(pz_settings *settings, char letter) {
         if (pz_verbosity > 1)
             printf("zlib-ng %s\n", zlibng_version());
         exit(0);
-    case 'x': settings->deflate.independent = 0; break;
+    case NO_INDEX: settings->deflate.independent = 0; break;
+    case INDEX: settings->index = 1; break;
     case 'Y': settings->sync = 1; break;
     default: usage_error("invalid option", option);
     }
@@ -174,6 +179,11 @@ static int parse_argument(pz_settings *settings, const char *arg, char *pending)
     }
     if (arg[0] != '-' || arg[1] == 0)
         return 0;
+    if (strncmp(arg, "--index=", 8) == 0 && arg[8]) {
+        settings->index = 1;
+        settings->index_name = arg + 8;
+        return 1;
+    }
     if (arg[1] == '-') {
         size_t count = sizeof(long_options) / sizeof(long_options[0]);
         for (size_t i = 0; i < count; i++) {
@@ -278,6 +288,17 @@ int main(int argc, char **argv) {
         if (!settings.decompress && !settings.list)
             pz_error("-11 needs zopfli, using -9");
         deflate->level = 9;
+    }
+    if (settings.index && !settings.decompress && !settings.list) {
+        int to_stdout = num_files == 0 || settings.to_stdout;
+        for (int i = 0; i < num_files && i < first_after_dashes; i++)
+            to_stdout |= strcmp(argv[i], "-") == 0;
+        if (!deflate->independent)
+            usage_error("cannot be combined with --no-index", "--index");
+        if (settings.index_name == NULL && to_stdout)
+            usage_error("output to stdout needs --index=file, not", "--index");
+        if (settings.index_name != NULL && (num_files > 1 || settings.recurse))
+            usage_error("cannot index several files in one", settings.index_name);
     }
     if (deflate->block_size == 0)
         deflate->block_size = (deflate->independent ? 1024 : 128) * 1024;

@@ -15,10 +15,13 @@
 static const char *const compressed_suffixes[] = {".gz", "-gz", ".tgz", ".z", "-z", "_z", ".Z", ".zz", "-zz",
                                                   ".zip", ".ZIP", NULL};
 static char *volatile partial_output;
+static char *volatile partial_index;
 
 void pz_remove_partial(void) {
     if (partial_output != NULL)
         unlink(partial_output);
+    if (partial_index != NULL)
+        unlink(partial_index);
 }
 
 static char *join(const char *first, size_t first_len, const char *second) {
@@ -80,6 +83,8 @@ static char *decompressed_name(const char *path, const pz_settings *settings, co
  * Copy owner, permissions and times as far as allowed. As in pigz, failures are not reported.
  */
 static void copy_metadata(int fd, const struct stat *from, uint32_t mtime) {
+    if (!S_ISREG(from->st_mode))
+        return;
 #ifdef _WIN32
     struct __utimbuf64 times = {from->st_atime, mtime ? mtime : from->st_mtime};
     _futime64(fd, &times);
@@ -123,7 +128,8 @@ static FILE *create_output(const char *path, const struct stat *input, int force
         }
         unlink(path);
     }
-    int fd = open(path, PZ_CREATE_FLAGS, PZ_CREATE_MODE);
+    /* Private until it gets the permissions of the input, if that is a file */
+    int fd = open(path, PZ_CREATE_FLAGS, S_ISREG(input->st_mode) ? 0600 : 0666);
     FILE *fout = fd < 0 ? NULL : fdopen(fd, "wb");
     if (fout == NULL)
         pz_error("cannot create %s: %s", path, strerror(errno));
@@ -225,7 +231,7 @@ static int read_trailer(pz_source *src, size_t header_size, pz_totals *totals) {
  */
 static int finish_output(FILE *fout, const char *output, const struct stat *input, uint32_t mtime, int sync,
                          int status) {
-    if (status >= 0 && (fflush(fout) != 0 || (sync && output != NULL && pz_sync(fileno(fout)) != 0)))
+    if (status >= 0 && (ferror(fout) || fflush(fout) != 0 || (sync && output != NULL && pz_sync(fileno(fout)) != 0)))
         status = pz_error("write error: %s", strerror(errno));
     if (output == NULL)
         return status;
@@ -235,7 +241,33 @@ static int finish_output(FILE *fout, const char *output, const struct stat *inpu
         status = pz_error("write error: %s", strerror(errno));
     if (status < 0)
         unlink(output);
-    partial_output = NULL;
+    return status;
+}
+
+/* ===========================================================================
+ * Compress to fout, and write an index next to it. The index is created first, so that nothing is
+ * compressed if that fails.
+ */
+static int deflate_indexed(FILE *fin, FILE *fout, const char *path, const struct stat *info, pz_options *opts,
+                           const pz_settings *settings) {
+    pz_index index = {0};
+    char *name = settings->index_name ? join("", 0, settings->index_name) : join(path, strlen(path), ".gzidx");
+    FILE *findex = create_output(name, info, settings->force);
+    int status = -1;
+
+    if (findex != NULL) {
+        partial_index = name;
+        opts->index = &index;
+        status = pz_deflate(fin, fout, opts);
+        if (status == 0 && fflush(fout) != 0)
+            status = pz_error("write error: %s", strerror(errno));
+        if (status == 0)
+            pz_write_index(findex, &index, opts->block_size);
+        status = finish_output(findex, name, info, 0, settings->sync, status);
+        partial_index = NULL;
+    }
+    free(index.offsets);
+    free(name);
     return status;
 }
 
@@ -302,11 +334,14 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
         status = pz_inflate(&src, fout, settings->deflate.threads, pass_through, &totals);
         if (settings->list && status >= 0)
             print_totals(path, settings, &header, &totals);
-    } else
+    } else if (settings->index)
+        status = deflate_indexed(fin, fout, path, info, &opts, settings);
+    else
         status = pz_deflate(fin, fout, &opts);
     if (fout != NULL)
         status = finish_output(fout, output, info, settings->restore & PZ_TIME ? header.mtime : 0, settings->sync,
                                status);
+    partial_output = NULL;
 
 done:
     free(output);

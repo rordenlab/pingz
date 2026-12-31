@@ -22,7 +22,7 @@
 #define FLAG_COMMENT 16
 #define FLAG_RESERVED 0xe0
 
-void pz_put_le(FILE *fout, uint32_t value, int bytes) {
+void pz_put_le(FILE *fout, uint64_t value, int bytes) {
     for (; bytes > 0; bytes--, value >>= 8)
         fputc((int)(value & 0xff), fout);
 }
@@ -35,7 +35,10 @@ uint32_t pz_get_le(const uint8_t *src, int bytes) {
     return value;
 }
 
-void pz_write_header(FILE *fout, const pz_header *header, int32_t level) {
+size_t pz_write_header(FILE *fout, const pz_header *header, int32_t level) {
+    size_t name_size = header->name ? strlen(header->name) + 1 : 0;
+    size_t comment_size = header->comment ? strlen(header->comment) + 1 : 0;
+
     pz_put_le(fout, 0x088b1f, 3); /* magic number and deflate */
     fputc((header->block_size ? FLAG_EXTRA : 0) | (header->name ? FLAG_NAME : 0) |
           (header->comment ? FLAG_COMMENT : 0), fout);
@@ -51,9 +54,26 @@ void pz_write_header(FILE *fout, const pz_header *header, int32_t level) {
         pz_put_le(fout, header->block_size, 4);
     }
     if (header->name)
-        fwrite(header->name, 1, strlen(header->name) + 1, fout);
+        fwrite(header->name, 1, name_size, fout);
     if (header->comment)
-        fwrite(header->comment, 1, strlen(header->comment) + 1, fout);
+        fwrite(header->comment, 1, comment_size, fout);
+    return 10 + (header->block_size ? 15 : 0) + name_size + comment_size;
+}
+
+void pz_write_index(FILE *fout, const pz_index *index, uint32_t block_size) {
+    fputs("GZIDX", fout);
+    pz_put_le(fout, 1, 1); /* version */
+    pz_put_le(fout, 0, 1); /* flags */
+    pz_put_le(fout, index->compressed_size, 8);
+    pz_put_le(fout, index->original_size, 8);
+    pz_put_le(fout, block_size, 4);
+    pz_put_le(fout, PZ_WINDOW_SIZE, 4);
+    pz_put_le(fout, index->num_blocks, 4);
+    for (size_t i = 0; i < index->num_blocks; i++) {
+        pz_put_le(fout, index->offsets[2 * i], 8);
+        pz_put_le(fout, index->offsets[2 * i + 1], 8);
+        pz_put_le(fout, 0, 2); /* starts at bit 0, and has no window as it needs no earlier data */
+    }
 }
 
 /* Return the string at *next and move *next past it, or return NULL if it does not end before end */

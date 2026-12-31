@@ -25,6 +25,15 @@ typedef struct pz_header_s {
     size_t size;            /* bytes used by the header itself */
 } pz_header;
 
+/* Where each block starts. The offsets are pairs: in the compressed file, and in the original data. */
+typedef struct pz_index_s {
+    uint64_t *offsets;
+    size_t num_blocks;
+    size_t max_blocks;
+    uint64_t compressed_size;
+    uint64_t original_size;
+} pz_index;
+
 typedef struct pz_options_s {
     int32_t level;
     int32_t strategy;
@@ -33,6 +42,7 @@ typedef struct pz_options_s {
     int independent;        /* blocks can be decompressed alone */
     int rsyncable;          /* the input's content decides where blocks end */
     pz_header header;       /* name, comment and mtime to store */
+    pz_index *index;        /* filled in if not NULL. The caller frees the offsets. */
 } pz_options;
 
 /* A file being decompressed, with the part that has been read but not used */
@@ -57,11 +67,14 @@ extern int pz_verbosity;            /* 0 for -q, 1 by default, 2 for -v */
 /* Print a message to stderr. Always returns -1, so callers can return it. */
 int pz_error(const char *format, ...);
 
-/* Write or read a little-endian number of up to 4 bytes */
-void pz_put_le(FILE *fout, uint32_t value, int bytes);
+/* Write or read a little-endian number of up to 8 or 4 bytes */
+void pz_put_le(FILE *fout, uint64_t value, int bytes);
 uint32_t pz_get_le(const uint8_t *src, int bytes);
-/* Write a gzip header. The block lengths are only stored if they are not 0. The caller checks ferror. */
-void pz_write_header(FILE *fout, const pz_header *header, int32_t level);
+/* Write a .gzidx file, as read by indexed_gzip and rapidgzip. The caller checks ferror. */
+void pz_write_index(FILE *fout, const pz_index *index, uint32_t block_size);
+/* Write a gzip header and return its length. The block lengths are only stored if they are not 0. The
+ * caller checks ferror. */
+size_t pz_write_header(FILE *fout, const pz_header *header, int32_t level);
 /* Parse a gzip header. Strings point into buf. Returns 0, or -1 if it is damaged or longer than len. */
 int pz_read_header(const uint8_t *buf, size_t len, pz_header *header);
 
@@ -85,6 +98,8 @@ typedef struct pz_settings_s {
     int force;
     int keep;
     int recurse;
+    int index;              /* also write a .gzidx file when compressing */
+    const char *index_name; /* NULL to use the name of the input */
     int sync;               /* flush output to the storage device */
     int store;              /* PZ_NAME and PZ_TIME to save in the header when compressing */
     int restore;            /* PZ_NAME and PZ_TIME to use from the header when decompressing */

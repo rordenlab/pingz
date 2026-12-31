@@ -20,7 +20,6 @@
 #  include <sys/utime.h>
 #  define SET_BINARY_MODE(file) _setmode(_fileno(file), _O_BINARY)
 #  define PZ_CREATE_FLAGS (_O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY)
-#  define PZ_CREATE_MODE (_S_IREAD | _S_IWRITE)
 #  define open _open
 #  define fdopen _fdopen
 #  define fileno _fileno
@@ -45,7 +44,6 @@
 #  include <unistd.h>
 #  define SET_BINARY_MODE(file) ((void)(file))
 #  define PZ_CREATE_FLAGS (O_CREAT | O_EXCL | O_WRONLY)
-#  define PZ_CREATE_MODE 0600
 #  define IS_SEPARATOR(character) ((character) == '/')
 #  define SAME_FILE(a, b) ((a)->st_dev == (b)->st_dev && (a)->st_ino == (b)->st_ino)
 #  ifdef F_FULLFSYNC /* on macOS, fsync leaves data in the cache of the drive */
