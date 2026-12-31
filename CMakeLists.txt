@@ -6,6 +6,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
 endif()
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
+add_compile_definitions(_FILE_OFFSET_BITS=64)
 
 option(PINGZ_TESTS "Build the tests" ON)
 set(ZLIBNG_DIR "" CACHE PATH "zlib-ng source tree; empty uses an installed package or downloads the pinned tag")
@@ -30,7 +31,7 @@ endif()
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
-add_executable(pingz pingz.c pz_deflate.c pz_inflate.c)
+add_executable(pingz pingz.c pz_deflate.c pz_file.c pz_format.c pz_inflate.c)
 target_compile_definitions(pingz PRIVATE PINGZ_VERSION="${PROJECT_VERSION}")
 target_link_libraries(pingz PRIVATE zlib-ng::zlib Threads::Threads)
 if(MSVC)
@@ -44,6 +45,8 @@ install(TARGETS pingz DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 if(PINGZ_TESTS)
     enable_testing()
-    add_test(NAME roundtrip COMMAND ${CMAKE_COMMAND} -DPINGZ=$<TARGET_FILE:pingz>
-        -DWORK=${CMAKE_CURRENT_BINARY_DIR}/roundtrip -P ${CMAKE_CURRENT_SOURCE_DIR}/test/roundtrip.cmake)
+    foreach(name roundtrip options)
+        add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -DPINGZ=$<TARGET_FILE:pingz>
+            -DWORK=${CMAKE_CURRENT_BINARY_DIR}/${name} -P ${CMAKE_CURRENT_SOURCE_DIR}/test/${name}.cmake)
+    endforeach()
 endif()

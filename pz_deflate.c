@@ -7,11 +7,7 @@
  * calling thread reads, workers compress, and a writer thread emits the blocks in order.
  *
  * Independent blocks use no history, and each but the last ends with two empty stored blocks. The
- * resulting bytes 00 00 FF FF 00 00 00 FF FF (as written by pigz -i) let a reader find the blocks. A
- * gzip extra field gives the uncompressed block lengths, so block n can be located by counting:
- *
- *     'P' 'Z'  9 (uint16)  version 1 (uint8)  first length (uint32)  other lengths (uint32)
- *
+ * resulting bytes 00 00 FF FF 00 00 00 FF FF (as written by pigz -i) let a reader find the blocks.
  * Otherwise each block is primed with the 32K before it, which compresses slightly better.
  */
 
@@ -23,10 +19,17 @@
 #include "pz.h"
 #include "pz_port.h"
 
+/* With rsyncable, deflate blocks end where a rolling hash of the last 19 bytes has this value, which is
+ * every 4096 bytes on average. A change in the input then only affects the output nearby. The hash and
+ * its constants are those of pigz. */
+#define RSYNC_MASK 0xfffu
+#define RSYNC_HIT 0x7ffu
+
 typedef struct pz_job_s {
     uint8_t *history;       /* PZ_WINDOW_SIZE bytes of preceding input, followed by the block */
     uint8_t *in;
     uint8_t *out;
+    size_t read_len;        /* bytes in the buffer; those after in_len belong to the next job */
     size_t in_len;
     size_t out_len;
     uint32_t crc;
@@ -55,14 +58,33 @@ typedef struct pz_ring_s {
     int failed;
 } pz_ring;
 
-static void put_le(uint8_t *dest, uint32_t value, int bytes) {
-    for (int i = 0; i < bytes; i++)
-        dest[i] = (uint8_t)(value >> (8 * i));
+static int init_stream(zng_stream *strm, const pz_options *opts) {
+    memset(strm, 0, sizeof(*strm));
+    return zng_deflateInit2(strm, opts->level, Z_DEFLATED, -MAX_WBITS, 8, opts->strategy) == Z_OK;
 }
 
-static int init_stream(zng_stream *strm, int32_t level) {
-    memset(strm, 0, sizeof(*strm));
-    return zng_deflateInit2(strm, level, Z_DEFLATED, -MAX_WBITS, 8, Z_DEFAULT_STRATEGY) == Z_OK;
+/* Return the length of the data up to and including the next hash hit, or len if there is none */
+static size_t next_hit(const uint8_t *data, size_t len) {
+    uint32_t hash = RSYNC_HIT;
+
+    for (size_t i = 0; i < len; i++) {
+        hash = ((hash << 1) ^ data[i]) & RSYNC_MASK;
+        if (hash == RSYNC_HIT)
+            return i + 1;
+    }
+    return len;
+}
+
+/* Return the end of the last whole piece in a block, or its length if that leaves too little history */
+static size_t last_hit(const uint8_t *data, size_t len) {
+    size_t end = 0;
+
+    for (;;) {
+        size_t piece = next_hit(data + end, len - end);
+        if (end + piece == len)
+            return end < PZ_WINDOW_SIZE ? len : end;
+        end += piece;
+    }
 }
 
 /* ===========================================================================
@@ -79,12 +101,20 @@ static int read_job(pz_ring *ring, pz_job *job, const pz_job *previous) {
             return pz_error("out of memory");
         job->in = job->history + PZ_WINDOW_SIZE;
     }
-    if (previous != NULL && !ring->opts->independent)
-        memcpy(job->history, previous->in + block_size - PZ_WINDOW_SIZE, PZ_WINDOW_SIZE);
+    size_t kept = 0;
+    if (previous != NULL) {
+        kept = previous->read_len - previous->in_len;
+        memcpy(job->in, previous->in + previous->in_len, kept);
+        if (!ring->opts->independent) /* a short block is preceded by its own history */
+            memcpy(job->history, previous->in + previous->in_len - PZ_WINDOW_SIZE, PZ_WINDOW_SIZE);
+    }
     /* Reading a terminal again after its end would wait for more input */
-    job->in_len = feof(ring->fin) ? 0 : fread(job->in, 1, block_size, ring->fin);
+    job->read_len = kept + (feof(ring->fin) ? 0 : fread(job->in + kept, 1, block_size - kept, ring->fin));
     if (ferror(ring->fin))
         return pz_error("read error");
+    job->in_len = job->read_len;
+    if (ring->opts->rsyncable && job->read_len == block_size)
+        job->in_len = last_hit(job->in, job->read_len);
     return 0;
 }
 
@@ -98,14 +128,23 @@ static int compress_job(const pz_ring *ring, zng_stream *strm, pz_job *job, int 
         /* A stream that is reset before deflateSetDictionary can choose matches that depend on its
          * earlier input. A new stream keeps the output independent of which thread runs the job. */
         zng_deflateEnd(strm);
-        if (!init_stream(strm, ring->opts->level))
+        if (!init_stream(strm, ring->opts))
             return pz_error("out of memory");
         zng_deflateSetDictionary(strm, job->history, PZ_WINDOW_SIZE);
     }
     strm->next_in = job->in;
-    strm->avail_in = (uint32_t)job->in_len;
     strm->next_out = job->out;
     strm->avail_out = (uint32_t)(ring->out_size - sizeof(empty_block));
+    size_t left = job->in_len;
+    if (ring->opts->rsyncable) {
+        size_t piece;
+        while ((piece = next_hit(strm->next_in, left)) < left) {
+            strm->avail_in = (uint32_t)piece;
+            zng_deflate(strm, Z_SYNC_FLUSH);
+            left -= piece;
+        }
+    }
+    strm->avail_in = (uint32_t)left;
     int32_t err = zng_deflate(strm, job->last ? Z_FINISH : Z_SYNC_FLUSH);
     if (err != (job->last ? Z_STREAM_END : Z_OK) || strm->avail_in != 0 || strm->avail_out == 0)
         return pz_error("internal error: compressed block is too large");
@@ -125,31 +164,19 @@ static int write_job(pz_ring *ring, const pz_job *job, int first) {
     FILE *fout = ring->fout;
 
     if (first) {
-        uint8_t header[25] = {0x1f, 0x8b, Z_DEFLATED};
-        size_t header_len = 10;
-        header[8] = ring->opts->level == 9 ? 2 : ring->opts->level == 1 ? 4 : 0;
-        header[9] = 3; /* Unix */
-        if (ring->opts->independent && !job->last) {
-            header[3] = 4; /* FEXTRA */
-            put_le(header + 10, 13, 2);
-            header[12] = 'P';
-            header[13] = 'Z';
-            put_le(header + 14, 9, 2);
-            header[16] = 1;
-            put_le(header + 17, (uint32_t)job->in_len, 4);
-            put_le(header + 21, ring->opts->block_size, 4);
-            header_len = 25;
+        pz_header header = ring->opts->header;
+        if (ring->opts->independent && !ring->opts->rsyncable && !job->last) {
+            header.first_block = (uint32_t)job->in_len;
+            header.block_size = ring->opts->block_size;
         }
-        fwrite(header, 1, header_len, fout);
+        pz_write_header(fout, &header, ring->opts->level);
     }
     fwrite(job->out, 1, job->out_len, fout);
     ring->crc = zng_crc32_combine(ring->crc, job->crc, (z_off64_t)job->in_len);
     ring->total += job->in_len;
     if (job->last) {
-        uint8_t trailer[8];
-        put_le(trailer, ring->crc, 4);
-        put_le(trailer + 4, (uint32_t)ring->total, 4);
-        fwrite(trailer, 1, sizeof(trailer), fout);
+        pz_put_le(fout, ring->crc, 4);
+        pz_put_le(fout, (uint32_t)ring->total, 4);
     }
     return ferror(fout) ? pz_error("write error") : 0;
 }
@@ -170,7 +197,7 @@ static pz_thread_ret PZ_THREAD_CALL compress_thread(void *arg) {
     pz_ring *ring = arg;
     zng_stream strm;
 
-    if (!init_stream(&strm, ring->opts->level)) {
+    if (!init_stream(&strm, ring->opts)) {
         pz_error("out of memory");
         fail(ring);
         return 0;
@@ -268,8 +295,7 @@ static int deflate_threads(pz_ring *ring) {
             fail(ring);
             break;
         }
-        int last = next->in_len == 0;
-        job->last = last;
+        job->last = next->in_len == 0;
         publish_job(ring);
         if (num_workers < max_workers && pz_thread_create(&workers[num_workers], compress_thread, ring) == 0)
             num_workers++;
@@ -277,7 +303,7 @@ static int deflate_threads(pz_ring *ring) {
             fail(ring);
             break;
         }
-        if (last)
+        if (job->last)
             break;
     }
 
@@ -302,25 +328,21 @@ static int deflate_threads(pz_ring *ring) {
  */
 static int deflate_serial(pz_ring *ring) {
     zng_stream strm;
-    pz_job *job = &ring->jobs[0];
-    pz_job *next = &ring->jobs[1];
+    int last = 0;
 
-    if (!init_stream(&strm, ring->opts->level))
+    if (!init_stream(&strm, ring->opts))
         return pz_error("out of memory");
-    int err = read_job(ring, job, NULL);
-    for (int first = 1; err == 0; first = 0) {
+    int err = read_job(ring, &ring->jobs[0], NULL);
+    for (uint64_t number = 0; err == 0 && !last; number++) {
+        pz_job *job = &ring->jobs[number % 2];
+        pz_job *next = &ring->jobs[(number + 1) % 2];
         err = read_job(ring, next, job);
         if (err)
             break;
-        job->last = next->in_len == 0;
-        err = compress_job(ring, &strm, job, first);
+        last = job->last = next->in_len == 0;
+        err = compress_job(ring, &strm, job, number == 0);
         if (err == 0)
-            err = write_job(ring, job, first);
-        if (job->last)
-            break;
-        pz_job *swap = job;
-        job = next;
-        next = swap;
+            err = write_job(ring, job, number == 0);
     }
     zng_deflateEnd(&strm);
     return err;
@@ -337,8 +359,11 @@ int pz_deflate(FILE *fin, FILE *fout, const pz_options *opts) {
     ring.jobs = calloc((size_t)ring.num_jobs, sizeof(*ring.jobs));
     if (ring.jobs == NULL)
         return pz_error("out of memory");
-    /* deflateBound does not count the marker that ends a flushed block */
+    /* deflateBound does not count the marker that ends a flushed block. Flushing at every hash hit adds
+     * 10 bytes or less to each piece, and pieces have at least 5 bytes. */
     ring.out_size = zng_deflateBound(NULL, opts->block_size) + 32;
+    if (opts->rsyncable)
+        ring.out_size += 2 * (size_t)opts->block_size;
 
     status = opts->threads > 1 ? deflate_threads(&ring) : deflate_serial(&ring);
 

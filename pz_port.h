@@ -6,19 +6,53 @@
 #ifndef PZ_PORT_H_
 #define PZ_PORT_H_
 
+#include <fcntl.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 
 #ifdef _WIN32
 #  define WIN32_LEAN_AND_MEAN
 #  include <windows.h>
-#  include <fcntl.h>
 #  include <io.h>
 #  include <process.h>
+#  include <sys/utime.h>
 #  define SET_BINARY_MODE(file) _setmode(_fileno(file), _O_BINARY)
+#  define PZ_CREATE_FLAGS (_O_CREAT | _O_EXCL | _O_WRONLY | _O_BINARY)
+#  define PZ_CREATE_MODE (_S_IREAD | _S_IWRITE)
+#  define open _open
+#  define fdopen _fdopen
+#  define fileno _fileno
+#  define isatty _isatty
+#  define unlink _unlink
+#  define lstat _stat64
+#  define stat _stat64
+#  define fstat _fstat64
+#  define fseeko _fseeki64
+#  define ftello _ftelli64
+#  define pz_sync _commit
+#  define S_ISREG(mode) (((mode) & _S_IFMT) == _S_IFREG)
+#  define S_ISDIR(mode) (((mode) & _S_IFMT) == _S_IFDIR)
+#  define S_ISFIFO(mode) (((mode) & _S_IFMT) == _S_IFIFO)
+#  define S_ISLNK(mode) 0
+#  define IS_SEPARATOR(character) ((character) == '/' || (character) == '\\' || (character) == ':')
+#  define SAME_FILE(a, b) ((void)(a), (void)(b), 0) /* there are no inode numbers */
 #else
+#  include <dirent.h>
 #  include <pthread.h>
+#  include <sys/time.h>
 #  include <unistd.h>
 #  define SET_BINARY_MODE(file) ((void)(file))
+#  define PZ_CREATE_FLAGS (O_CREAT | O_EXCL | O_WRONLY)
+#  define PZ_CREATE_MODE 0600
+#  define IS_SEPARATOR(character) ((character) == '/')
+#  define SAME_FILE(a, b) ((a)->st_dev == (b)->st_dev && (a)->st_ino == (b)->st_ino)
+#  ifdef F_FULLFSYNC /* on macOS, fsync leaves data in the cache of the drive */
+#    define pz_sync(fd) (fcntl(fd, F_FULLFSYNC) == -1 ? fsync(fd) : 0)
+#  else
+#    define pz_sync fsync
+#  endif
 #endif
 
 /* A thread function is declared: static pz_thread_ret PZ_THREAD_CALL name(void *arg), and returns 0.

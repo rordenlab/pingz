@@ -69,4 +69,7 @@ run(ok members.gz members.out ${PINGZ} -d)
 file(WRITE ${WORK}/members "x${text}x")
 same(members members.out)
 
-run(fail blocks out ${PINGZ} -d)
+# A second member with a damaged header is an error and not trailing junk
+execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/byte.gz ${CMAKE_CURRENT_LIST_DIR}/damaged.gz
+    OUTPUT_FILE ${WORK}/members.gz)
+run(fail members.gz out ${PINGZ} -d)

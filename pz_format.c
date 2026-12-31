@@ -1,0 +1,111 @@
+/* pz_format.c -- gzip headers
+ * Copyright (C) 2026 pingz contributors
+ * For conditions of distribution and use, see copyright notice in LICENSE.md
+ */
+
+/* A gzip extra field describes a file whose blocks can be decompressed alone:
+ *
+ *     'P' 'Z'  9 (uint16)  version 1 (uint8)  first block (uint32)  other blocks (uint32)
+ *
+ * The lengths are uncompressed bytes. The last block may be shorter.
+ */
+
+#include <string.h>
+
+#include "pz.h"
+
+#define FLAG_HCRC 2
+#define FLAG_EXTRA 4
+#define FLAG_NAME 8
+#define FLAG_COMMENT 16
+#define FLAG_RESERVED 0xe0
+
+void pz_put_le(FILE *fout, uint32_t value, int bytes) {
+    for (; bytes > 0; bytes--, value >>= 8)
+        fputc((int)(value & 0xff), fout);
+}
+
+uint32_t pz_get_le(const uint8_t *src, int bytes) {
+    uint32_t value = 0;
+
+    while (bytes-- > 0)
+        value = value << 8 | src[bytes];
+    return value;
+}
+
+void pz_write_header(FILE *fout, const pz_header *header, int32_t level) {
+    pz_put_le(fout, 0x088b1f, 3); /* magic number and deflate */
+    fputc((header->block_size ? FLAG_EXTRA : 0) | (header->name ? FLAG_NAME : 0) |
+          (header->comment ? FLAG_COMMENT : 0), fout);
+    pz_put_le(fout, header->mtime, 4);
+    fputc(level == 9 ? 2 : level == 1 ? 4 : 0, fout);
+    fputc(3, fout); /* Unix */
+    if (header->block_size) {
+        pz_put_le(fout, 13, 2);
+        fputs("PZ", fout);
+        pz_put_le(fout, 9, 2);
+        fputc(1, fout);
+        pz_put_le(fout, header->first_block, 4);
+        pz_put_le(fout, header->block_size, 4);
+    }
+    if (header->name)
+        fwrite(header->name, 1, strlen(header->name) + 1, fout);
+    if (header->comment)
+        fwrite(header->comment, 1, strlen(header->comment) + 1, fout);
+}
+
+/* Return the string at *next and move *next past it, or return NULL if it does not end before end */
+static const char *get_string(const uint8_t **next, const uint8_t *end) {
+    const uint8_t *text = *next;
+    const uint8_t *zero = memchr(text, 0, (size_t)(end - text));
+
+    if (zero == NULL)
+        return NULL;
+    *next = zero + 1;
+    return (const char *)text;
+}
+
+static void read_extra(const uint8_t *next, const uint8_t *end, pz_header *header) {
+    while (end - next >= 4) {
+        uint32_t len = pz_get_le(next + 2, 2);
+        const uint8_t *data = next + 4;
+        if (len > (size_t)(end - data))
+            return;
+        if (next[0] == 'P' && next[1] == 'Z' && len == 9 && data[0] == 1) {
+            header->first_block = pz_get_le(data + 1, 4);
+            header->block_size = pz_get_le(data + 5, 4);
+        }
+        next = data + len;
+    }
+}
+
+int pz_read_header(const uint8_t *buf, size_t len, pz_header *header) {
+    const uint8_t *next = buf + 10;
+    const uint8_t *end = buf + len;
+
+    memset(header, 0, sizeof(*header));
+    if (len < 10 || buf[0] != 0x1f || buf[1] != 0x8b || buf[2] != 8 || (buf[3] & FLAG_RESERVED))
+        return -1;
+    header->mtime = pz_get_le(buf + 4, 4);
+    if (buf[3] & FLAG_EXTRA) {
+        if (end - next < 2)
+            return -1;
+        uint32_t extra_len = pz_get_le(next, 2);
+        next += 2;
+        if (extra_len > (size_t)(end - next))
+            return -1;
+        read_extra(next, next + extra_len, header);
+        next += extra_len;
+    }
+    if ((buf[3] & FLAG_NAME) && (header->name = get_string(&next, end)) == NULL)
+        return -1;
+    if ((buf[3] & FLAG_COMMENT) && (header->comment = get_string(&next, end)) == NULL)
+        return -1;
+    if (buf[3] & FLAG_HCRC) {
+        if (end - next < 2)
+            return -1;
+        next += 2;
+    }
+    header->size = (size_t)(next - buf);
+    return 0;
+}

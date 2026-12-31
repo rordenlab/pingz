@@ -6,6 +6,7 @@
 #ifndef PZ_H_
 #define PZ_H_
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 
@@ -15,19 +16,87 @@
 #define PZ_MAX_BLOCK (1024 * 1024 * 1024)
 #define PZ_MAX_THREADS 1024
 
+typedef struct pz_header_s {
+    const char *name;       /* NULL if absent */
+    const char *comment;    /* NULL if absent */
+    uint32_t mtime;         /* 0 if unknown */
+    uint32_t first_block;   /* uncompressed block lengths, 0 if not described */
+    uint32_t block_size;
+    size_t size;            /* bytes used by the header itself */
+} pz_header;
+
 typedef struct pz_options_s {
     int32_t level;
+    int32_t strategy;
     int32_t threads;
     uint32_t block_size;    /* uncompressed bytes per block */
-    int independent;        /* blocks can be decompressed alone, and the header describes them */
+    int independent;        /* blocks can be decompressed alone */
+    int rsyncable;          /* the input's content decides where blocks end */
+    pz_header header;       /* name, comment and mtime to store */
 } pz_options;
 
-/* Print "pingz: <message>" to stderr. Always returns -1, so callers can return it. */
+/* A file being decompressed, with the part that has been read but not used */
+typedef struct pz_source_s {
+    FILE *file;
+    uint8_t *buf;           /* PZ_BUF_SIZE bytes */
+    uint8_t *next;
+    size_t avail;
+    uint64_t total;         /* bytes read from file */
+} pz_source;
+
+typedef struct pz_totals_s {
+    uint64_t in;            /* deflate data, without headers and trailers */
+    uint64_t out;
+    uint32_t crc;
+} pz_totals;
+
+extern const char *pz_input_name;   /* shown in messages, may be NULL */
+extern int pz_verbosity;            /* 0 for -q, 1 by default, 2 for -v */
+
+/* Print a message to stderr. Always returns -1, so callers can return it. */
 int pz_error(const char *format, ...);
 
-/* Both read fin to its end, write to fout, and return 0, or -1 after reporting an error.
+/* Write or read a little-endian number of up to 4 bytes */
+void pz_put_le(FILE *fout, uint32_t value, int bytes);
+uint32_t pz_get_le(const uint8_t *src, int bytes);
+/* Write a gzip header. The block lengths are only stored if they are not 0. The caller checks ferror. */
+void pz_write_header(FILE *fout, const pz_header *header, int32_t level);
+/* Parse a gzip header. Strings point into buf. Returns 0, or -1 if it is damaged or longer than len. */
+int pz_read_header(const uint8_t *buf, size_t len, pz_header *header);
+
+/* Compress fin to fout as one gzip member. Returns 0, or -1 after reporting an error.
  * The caller flushes and closes fout. */
 int pz_deflate(FILE *fin, FILE *fout, const pz_options *opts);
-int pz_inflate(FILE *fin, FILE *fout);
+
+/* Read more input if fewer than PZ_BUF_SIZE / 2 bytes are available. Returns 0, or -1 after an error. */
+int pz_fill(pz_source *src);
+/* Decompress all gzip members to fout, or only check them if fout is NULL. With pass_through, data that
+ * is not compressed is copied. Returns as pz_deflate, or 1 after a warning. */
+int pz_inflate(pz_source *src, FILE *fout, int pass_through, pz_totals *totals);
+
+typedef struct pz_settings_s {
+    pz_options deflate;
+    int decompress;
+    int test;
+    int list;
+    int to_stdout;
+    int force;
+    int keep;
+    int recurse;
+    int sync;               /* flush output to the storage device */
+    int store;              /* PZ_NAME and PZ_TIME to save in the header when compressing */
+    int restore;            /* PZ_NAME and PZ_TIME to use from the header when decompressing */
+    const char *suffix;
+} pz_settings;
+
+#define PZ_NAME 1
+#define PZ_TIME 2
+
+/* Process a file or directory, or stdin if path is NULL. Returns 0, or 1 if anything was reported. */
+int pz_process(const char *path, const pz_settings *settings);
+/* Remove an unfinished output file. Safe to call from a signal handler. */
+void pz_remove_partial(void);
+/* Return the part of path after the last separator */
+const char *pz_base_name(const char *path);
 
 #endif /* PZ_H_ */

@@ -3,97 +3,307 @@
  * For conditions of distribution and use, see copyright notice in LICENSE.md
  */
 
+#include <signal.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include <zlib-ng.h>
+
 #include "pz.h"
 #include "pz_port.h"
+
+#define EXIT_USAGE 64
+
+const char *pz_input_name;
+int pz_verbosity = 1;
+
+static const struct {
+    const char *name;
+    char letter;
+} long_options[] = {
+    {"alias", 'A'}, {"ascii", 'a'}, {"best", '9'}, {"blocksize", 'b'}, {"comment", 'C'},
+    {"decompress", 'd'}, {"fast", '1'}, {"first", 'F'}, {"force", 'f'}, {"help", 'h'}, {"huffman", 'H'},
+    {"independent", 'i'}, {"iterations", 'I'}, {"keep", 'k'}, {"license", 'L'}, {"list", 'l'},
+    {"maxsplits", 'J'}, {"name", 'N'}, {"no-index", 'x'}, {"no-name", 'n'},
+    {"no-time", 'm'}, {"oneblock", 'O'}, {"processes", 'p'}, {"quiet", 'q'}, {"recursive", 'r'}, {"rle", 'U'},
+    {"rsyncable", 'R'}, {"silent", 'q'}, {"stdout", 'c'}, {"suffix", 'S'}, {"synchronous", 'Y'}, {"test", 't'},
+    {"time", 'M'}, {"to-stdout", 'c'}, {"uncompress", 'd'}, {"verbose", 'v'}, {"version", 'V'}, {"zip", 'K'},
+    {"zlib", 'z'},
+};
+
+static void show_help(void) {
+    printf("Usage: pingz [options] [files ...]\n\n"
+           "Compress files in place, adding the suffix .gz, or stdin to stdout. The options are those of pigz.\n\n"
+           "  -0 to -9, --fast, --best : compression level (default 6)\n"
+           "  -b, --blocksize n    : block size in KiB (default 1024, or 128 with --no-index)\n"
+           "  -c, --stdout         : write to standard output, keep files\n"
+           "  -C, --comment text   : store a comment in the header\n"
+           "  -d, --decompress     : decompress\n"
+           "  -f, --force          : overwrite, compress .gz files and links, write to a terminal\n"
+           "  -h, --help           : show this help\n"
+           "  -H, --huffman        : only use Huffman coding\n"
+           "  -i, --independent    : blocks that can be decompressed alone (default)\n"
+           "      --no-index       : slightly smaller output that cannot be decompressed in parallel\n"
+           "  -k, --keep           : keep input files\n"
+           "  -l, --list           : list compressed files\n"
+           "  -L, --license        : show the license\n"
+           "  -m, --no-time        : do not store or restore the modification time\n"
+           "  -M, --time           : store or restore the modification time\n"
+           "  -n, --no-name        : do not store or restore the name or modification time\n"
+           "  -N, --name           : store or restore the name and modification time\n"
+           "  -p, --processes n    : number of threads (default: all processors)\n"
+           "  -q, --quiet          : no messages, even on error\n"
+           "  -r, --recursive      : process the contents of directories\n"
+           "  -R, --rsyncable      : limit how far a change in the input affects the output\n"
+           "  -S, --suffix .sss    : use suffix .sss instead of .gz\n"
+           "  -t, --test           : check compressed files\n"
+           "  -U, --rle            : only use run-length encoding\n"
+           "  -v, --verbose        : show more\n"
+           "  -V, --version        : show the version\n"
+           "  -Y, --synchronous    : write output to permanent storage before removing the input\n"
+           "  --                   : treat all further arguments as files\n\n"
+           "-11 is the same as -9. -A, -F, -I, -J and -O have no effect. -K and -z are not supported yet.\n");
+}
 
 int pz_error(const char *format, ...) {
     va_list args;
 
-    va_start(args, format);
+    if (pz_verbosity == 0)
+        return -1;
     fputs("pingz: ", stderr);
+    if (pz_input_name != NULL)
+        fprintf(stderr, "%s: ", pz_input_name);
+    va_start(args, format);
     vfprintf(stderr, format, args);
-    fputc('\n', stderr);
     va_end(args);
+    fputc('\n', stderr);
     return -1;
 }
 
-static void show_help(void) {
-    printf("Usage: pingz [options] < input > output\n\n"
-           "  -0 to -9 : compression level\n"
-           "  -b size : block size in KiB (default 1024, or 128 with --no-index)\n"
-           "  -d : decompress\n"
-           "  --no-index : smaller output that cannot be decompressed in parallel\n"
-           "  -p count : number of threads\n"
-           "  -h : show this help\n"
-           "  -V : show the version\n");
+static void usage_error(const char *problem, const char *detail) {
+    pz_error("%s: %s", problem, detail);
+    exit(EXIT_USAGE);
 }
 
-/* ===========================================================================
- * Parse a whole number. Returns fallback if text is not a number between min and max.
- */
-static int64_t parse_number(const char *text, int64_t min, int64_t max, int64_t fallback) {
+/* Parse a whole number between min and max */
+static int64_t parse_number(const char *text, int64_t min, int64_t max, const char *problem) {
     char *end;
     long long value = strtoll(text, &end, 10);
 
-    return end == text || *end != 0 || value < min || value > max ? fallback : value;
+    if (*text < '0' || *text > '9' || *end != 0 || value < min || value > max)
+        usage_error(problem, text);
+    return value;
+}
+
+static void set_parameter(pz_settings *settings, char letter, const char *text) {
+    if (letter == 'b')
+        settings->deflate.block_size =
+            1024 * (uint32_t)parse_number(text, PZ_MIN_BLOCK / 1024, PZ_MAX_BLOCK / 1024, "invalid block size");
+    else if (letter == 'p')
+        settings->deflate.threads = (int32_t)parse_number(text, 1, PZ_MAX_THREADS, "invalid number of threads");
+    else if (letter == 'C')
+        settings->deflate.header.comment = text;
+    else if (letter == 'S') {
+        if (*text == 0 || strpbrk(text, "/\\") != NULL)
+            usage_error("invalid suffix", text);
+        settings->suffix = text;
+    }
+}
+
+/* Parse a level that starts at *arg and move *arg to its last digit */
+static int32_t parse_level(const char **arg) {
+    int32_t level = **arg - '0';
+
+    while ((*arg)[1] >= '0' && (*arg)[1] <= '9' && level < 100)
+        level = level * 10 + *++*arg - '0';
+    if (level == 10 || level > 11)
+        usage_error("only levels 0 to 9 and 11 are allowed", *arg);
+    return level;
+}
+
+static void set_option(pz_settings *settings, char letter) {
+    char option[3] = {'-', letter, 0};
+
+    switch (letter) {
+    case '1': case '9': settings->deflate.level = letter - '0'; break;
+    case 'c': settings->to_stdout = 1; break;
+    case 'd': settings->decompress = 1; break;
+    case 'f': settings->force = 1; break;
+    case 'F': case 'O': break; /* zopfli */
+    case 'h': show_help(); exit(0);
+    case 'H': settings->deflate.strategy = Z_HUFFMAN_ONLY; break;
+    case 'i': settings->deflate.independent = 1; break;
+    case 'k': settings->keep = 1; break;
+    case 'K': case 'z': usage_error("zip and zlib output are not supported", option); break;
+    case 'l': settings->list = 1; break;
+    case 'L': printf("pingz %s\nCopyright (C) 2026 pingz contributors\nSubject to the terms of the zlib license.\n"
+                     "No warranty is provided or implied.\n", PINGZ_VERSION); exit(0);
+    case 'm': case 'T': settings->store &= ~PZ_TIME; settings->restore &= ~PZ_TIME; break;
+    case 'M': settings->store |= PZ_TIME; settings->restore |= PZ_TIME; break;
+    case 'n': settings->store = settings->restore = 0; break;
+    case 'N': settings->store = settings->restore = PZ_NAME | PZ_TIME; break;
+    case 'q': pz_verbosity = 0; break;
+    case 'r': settings->recurse = 1; break;
+    case 'R': settings->deflate.rsyncable = 1; break;
+    case 't': settings->decompress = settings->test = 1; break;
+    case 'U': settings->deflate.strategy = Z_RLE; break;
+    case 'v': pz_verbosity++; break;
+    case 'V':
+        printf("pingz %s\n", PINGZ_VERSION);
+        if (pz_verbosity > 1)
+            printf("zlib-ng %s\n", zlibng_version());
+        exit(0);
+    case 'x': settings->deflate.independent = 0; break;
+    case 'Y': settings->sync = 1; break;
+    default: usage_error("invalid option", option);
+    }
+}
+
+/* ===========================================================================
+ * Process an argument. *pending is the option that still needs a parameter, or 0. Returns 0 if the
+ * argument is a file.
+ */
+static int parse_argument(pz_settings *settings, const char *arg, char *pending) {
+    if (*pending) {
+        if (*arg == '-')
+            usage_error("missing parameter before", arg);
+        set_parameter(settings, *pending, arg);
+        *pending = 0;
+        return 1;
+    }
+    if (arg[0] != '-' || arg[1] == 0)
+        return 0;
+    if (arg[1] == '-') {
+        size_t count = sizeof(long_options) / sizeof(long_options[0]);
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(arg + 2, long_options[i].name) != 0)
+                continue;
+            char letter = long_options[i].letter;
+            if (strchr("AbCIJpS", letter) != NULL)
+                *pending = letter;
+            else
+                set_option(settings, letter);
+            return 1;
+        }
+        usage_error("invalid option", arg);
+    }
+    while (*++arg) {
+        if (*arg >= '0' && *arg <= '9')
+            settings->deflate.level = parse_level(&arg);
+        else if (strchr("AbCIJpS", *arg) != NULL) {
+            /* The parameter can follow directly, as in -p4 */
+            if (arg[1])
+                set_parameter(settings, *arg, arg + 1);
+            else
+                *pending = *arg;
+            return 1;
+        } else
+            set_option(settings, *arg);
+    }
+    return 1;
+}
+
+static void parse_environment(pz_settings *settings, const char *variable) {
+    const char *value = getenv(variable);
+    char pending = 0;
+
+    if (value == NULL)
+        return;
+    /* Not freed, because settings may point into it */
+    char *copy = malloc(strlen(value) + 1);
+    if (copy == NULL)
+        usage_error("out of memory", variable);
+    strcpy(copy, value);
+    for (char *arg = strtok(copy, " \t"); arg != NULL; arg = strtok(NULL, " \t"))
+        if (!parse_argument(settings, arg, &pending))
+            usage_error("cannot provide files in the environment variable", variable);
+    if (pending)
+        usage_error("missing parameter in the environment variable", variable);
+}
+
+static void stop(int signal_number) {
+    (void)signal_number;
+    pz_remove_partial();
+    _exit(1);
 }
 
 int main(int argc, char **argv) {
-    pz_options opts = {6, 0, 0, 1};
-    int64_t block_kib = 0;
-    int decompress = 0;
-    int status;
+    pz_settings settings = {0};
+    char pending = 0;
+    int num_files = 0;
+    int first_after_dashes = argc;
+    int status = 0;
 
+#ifndef _WIN32
+    /* If a standard stream is closed, the next file opened would take its place and receive messages or
+     * data. Occupy it with a descriptor on which any use fails. */
+    for (int fd = 0; fd <= 2; fd++)
+        if (fcntl(fd, F_GETFD) == -1)
+            open("/dev/null", fd == 0 ? O_WRONLY : O_RDONLY);
+#endif
+
+    settings.deflate.level = 6;
+    settings.deflate.independent = 1;
+    settings.store = PZ_NAME | PZ_TIME;
+    settings.suffix = ".gz";
+    parse_environment(&settings, "GZIP");
+    parse_environment(&settings, "PIGZ");
+
+    const char *program = pz_base_name(argc > 0 ? argv[0] : "");
+    size_t program_len = strcspn(program, "."); /* without .exe */
+    if (strncmp(program, "unp", 3) == 0 || strncmp(program, "gunzip", 6) == 0)
+        settings.decompress = 1;
+    if (program_len >= 3 && strncmp(program + program_len - 3, "cat", 3) == 0)
+        settings.decompress = settings.to_stdout = 1;
+
+    if (argc < 2 && isatty(fileno(settings.decompress ? stdin : stdout))) {
+        show_help();
+        return 0;
+    }
+    /* Options apply to all files, wherever they are. Files are moved to the front of argv. */
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "-d") == 0)
-            decompress = 1;
-        else if (argv[i][0] == '-' && argv[i][1] >= '0' && argv[i][1] <= '9' && argv[i][2] == 0)
-            opts.level = argv[i][1] - '0';
-        else if (strcmp(argv[i], "--no-index") == 0)
-            opts.independent = 0;
-        else if (strcmp(argv[i], "-b") == 0 && i + 1 < argc) {
-            block_kib = parse_number(argv[++i], PZ_MIN_BLOCK / 1024, PZ_MAX_BLOCK / 1024, -1);
-            if (block_kib < 0) {
-                pz_error("invalid block size: %s", argv[i]);
-                return 64;   /* EX_USAGE */
-            }
-        } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
-            opts.threads = (int32_t)parse_number(argv[++i], 1, PZ_MAX_THREADS, -1);
-            if (opts.threads < 0) {
-                pz_error("invalid number of threads: %s", argv[i]);
-                return 64;   /* EX_USAGE */
-            }
-        } else if (strcmp(argv[i], "-h") == 0) {
-            show_help();
-            return 0;
-        } else if (strcmp(argv[i], "-V") == 0) {
-            printf("pingz %s\n", PINGZ_VERSION);
-            return 0;
-        } else {
-            pz_error("unsupported argument: %s", argv[i]);
-            return 64;   /* EX_USAGE */
-        }
+        if (strcmp(argv[i], "--") == 0 && !pending) {
+            first_after_dashes = num_files;
+            while (++i < argc)
+                argv[num_files++] = argv[i];
+        } else if (!parse_argument(&settings, argv[i], &pending))
+            argv[num_files++] = argv[i];
+    }
+    if (pending)
+        usage_error("missing parameter at the end of", "arguments");
+
+    pz_options *deflate = &settings.deflate;
+    if (deflate->level == 11) {
+        if (!settings.decompress && !settings.list)
+            pz_error("-11 needs zopfli, using -9");
+        deflate->level = 9;
+    }
+    if (deflate->block_size == 0)
+        deflate->block_size = (deflate->independent ? 1024 : 128) * 1024;
+    if (deflate->threads == 0) {
+        deflate->threads = pz_num_processors();
+        if (deflate->threads < 1 || deflate->threads > PZ_MAX_THREADS)
+            deflate->threads = 8;
     }
 
-    if (block_kib == 0)
-        block_kib = opts.independent ? 1024 : 128;
-    opts.block_size = (uint32_t)block_kib * 1024;
-    if (opts.threads == 0) {
-        opts.threads = pz_num_processors();
-        if (opts.threads < 1 || opts.threads > PZ_MAX_THREADS)
-            opts.threads = 8;
-    }
-
+    signal(SIGINT, stop);
+    signal(SIGTERM, stop);
+#ifdef SIGHUP
+    if (signal(SIGHUP, stop) == SIG_IGN) /* started by nohup */
+        signal(SIGHUP, SIG_IGN);
+#endif
     SET_BINARY_MODE(stdin);
     SET_BINARY_MODE(stdout);
-
-    status = decompress ? pz_inflate(stdin, stdout) : pz_deflate(stdin, stdout, &opts);
-    /* A full disk may only be reported when the last buffer is written */
-    if (fclose(stdout) != 0 && status == 0)
-        status = pz_error("write error");
-    return status ? 1 : 0;
+    for (int i = 0; i < num_files; i++) {
+        int is_stdin = i < first_after_dashes && strcmp(argv[i], "-") == 0;
+        status |= pz_process(is_stdin ? NULL : argv[i], &settings);
+    }
+    if (num_files == 0)
+        status = pz_process(NULL, &settings);
+    if (fclose(stdout) != 0 && status == 0) {
+        pz_error("write error");
+        status = 1;
+    }
+    return status;
 }
