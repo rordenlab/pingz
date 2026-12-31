@@ -29,6 +29,10 @@ void pz_ring_destroy(pz_ring *ring);
 /* Stop all threads after an error, or when the remaining jobs are not needed */
 void pz_ring_fail(pz_ring *ring);
 
+int pz_ring_has_failed(pz_ring *ring);
+/* Return whether the reader has finished */
+int pz_ring_is_finished(pz_ring *ring);
+
 /* Reader: wait until a job's element is free. Returns 0 if the ring has failed. */
 int pz_ring_wait_free(pz_ring *ring, uint64_t number);
 void pz_ring_publish(pz_ring *ring);

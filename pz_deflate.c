@@ -43,6 +43,9 @@ typedef struct pz_deflater_s {
     pz_job *jobs;           /* num_jobs elements, used as described in pz_ring.h */
     uint64_t num_jobs;
     size_t out_size;
+    uint8_t start[PZ_NIFTI_SIZE]; /* the first start_len bytes of input */
+    size_t start_len;
+    uint32_t first_block;   /* length of the first block if it is different, or 0 */
     uint32_t crc;           /* crc and total are only used by the thread that writes */
     uint64_t total;
     uint64_t out_total;
@@ -93,7 +96,10 @@ static int read_job(pz_deflater *state, pz_job *job, const pz_job *previous) {
         job->in = job->history + PZ_WINDOW_SIZE;
     }
     size_t kept = 0;
-    if (previous != NULL) {
+    if (previous == NULL) {
+        kept = state->start_len;
+        memcpy(job->in, state->start, kept);
+    } else {
         kept = previous->read_len - previous->in_len;
         memcpy(job->in, previous->in + previous->in_len, kept);
         if (!state->opts->independent) /* a short block is preceded by its own history */
@@ -104,6 +110,8 @@ static int read_job(pz_deflater *state, pz_job *job, const pz_job *previous) {
     if (ferror(state->fin))
         return pz_error("read error");
     job->in_len = job->read_len;
+    if (previous == NULL && state->first_block && state->first_block < job->read_len)
+        job->in_len = state->first_block;
     if (state->opts->rsyncable && job->read_len == block_size)
         job->in_len = last_hit(job->in, job->read_len);
     return 0;
@@ -188,6 +196,7 @@ static int write_job(pz_deflater *state, const pz_job *job, int first) {
         pz_put_le(fout, state->crc, 4);
         pz_put_le(fout, state->total, 4);
         if (index != NULL) {
+            index->block_size = state->opts->block_size;
             index->compressed_size = state->out_total + 8;
             index->original_size = state->total;
         }
@@ -219,8 +228,11 @@ static pz_thread_ret PZ_THREAD_CALL write_thread(void *arg) {
     uint64_t number;
 
     while (pz_ring_wait_done(&state->ring, &number)) {
-        if (write_job(state, &state->jobs[number % state->num_jobs], number == 0) != 0)
+        if (write_job(state, &state->jobs[number % state->num_jobs], number == 0) != 0) {
+            if (!pz_ring_is_finished(&state->ring))
+                pz_exit_if_stdin(state->fin);
             pz_ring_fail(&state->ring);
+        }
         pz_ring_release(&state->ring);
     }
     return 0;
@@ -243,6 +255,8 @@ static int deflate_threads(pz_deflater *state) {
         return pz_error("out of memory");
     }
     int have_writer = pz_thread_create(&writer, write_thread, state) == 0;
+    if (!have_writer)
+        pz_error("cannot create a thread");
     if (!have_writer || read_job(state, &state->jobs[0], NULL) != 0)
         pz_ring_fail(ring);
 
@@ -257,8 +271,10 @@ static int deflate_threads(pz_deflater *state) {
         pz_ring_publish(ring);
         if (num_workers < max_workers && pz_thread_create(&workers[num_workers], compress_thread, state) == 0)
             num_workers++;
-        if (num_workers == 0)
+        if (num_workers == 0) {
+            pz_error("cannot create a thread");
             pz_ring_fail(ring);
+        }
     }
 
     pz_ring_finish(ring);
@@ -299,10 +315,16 @@ static int deflate_serial(pz_deflater *state) {
 
 int pz_deflate(FILE *fin, FILE *fout, const pz_options *opts) {
     pz_deflater state = {0};
+    pz_options fitted = *opts;
     int status;
 
     state.fin = fin;
     state.fout = fout;
+    if (opts->fit_images) {
+        state.start_len = fread(state.start, 1, sizeof(state.start), fin);
+        pz_fit_nifti(state.start, state.start_len, &state.first_block, &fitted.block_size);
+        opts = &fitted;
+    }
     state.opts = opts;
     state.num_jobs = 2 * (uint64_t)opts->threads;
     state.jobs = calloc((size_t)state.num_jobs, sizeof(*state.jobs));

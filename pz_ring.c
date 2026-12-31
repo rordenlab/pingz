@@ -38,6 +38,21 @@ void pz_ring_fail(pz_ring *ring) {
     pz_mutex_unlock(&ring->mutex);
 }
 
+static int get_flag(pz_ring *ring, const int *flag) {
+    pz_mutex_lock(&ring->mutex);
+    int value = *flag;
+    pz_mutex_unlock(&ring->mutex);
+    return value;
+}
+
+int pz_ring_has_failed(pz_ring *ring) {
+    return get_flag(ring, &ring->failed);
+}
+
+int pz_ring_is_finished(pz_ring *ring) {
+    return get_flag(ring, &ring->finished);
+}
+
 int pz_ring_wait_free(pz_ring *ring, uint64_t number) {
     pz_mutex_lock(&ring->mutex);
     while (number - ring->released >= ring->size && !ring->failed)

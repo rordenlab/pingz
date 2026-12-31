@@ -142,7 +142,6 @@ static void inflate_segment(zng_stream *strm, pz_segment *segment) {
     zng_inflateReset(strm);
     strm->next_in = segment->in;
     strm->avail_in = (uint32_t)segment->in_len;
-    strm->total_out = 0;
     do {
         if (strm->total_out >= MAX_SEGMENT ||
             grow(&segment->out, &segment->out_size, strm->total_out ? strm->total_out + 1 : 1024 * 1024))
@@ -165,14 +164,11 @@ static pz_thread_ret PZ_THREAD_CALL inflate_thread(void *arg) {
     pz_inflater *inflater = arg;
     zng_stream strm = {0};
     uint64_t number;
-    int ready = zng_inflateInit2(&strm, -MAX_WBITS) == Z_OK;
 
+    zng_inflateInit2(&strm, -MAX_WBITS); /* if this fails, no segment becomes usable */
     while (pz_ring_start(&inflater->ring, &number)) {
         pz_segment *segment = &inflater->segments[number % inflater->ring.size];
-        if (ready)
-            inflate_segment(&strm, segment);
-        else
-            segment->usable = 0;
+        inflate_segment(&strm, segment);
         pz_ring_done(&inflater->ring, number);
     }
     zng_inflateEnd(&strm);
@@ -261,11 +257,8 @@ int pz_fill(pz_source *src, size_t need) {
         while (src->avail < need) {
             size_t kept = src->avail;
             const pz_segment *segment = next_segment(src);
-            if (segment == NULL) {
-                src->next = src->buf;
-                src->avail = kept;
-                return src->inflater->ring.failed ? -1 : 0;
-            }
+            if (segment == NULL)
+                return pz_ring_has_failed(&src->inflater->ring) ? -1 : 0;
             uint8_t *joined = realloc(src->buf, PZ_BUF_SIZE + segment->in_len);
             if (joined == NULL)
                 return pz_error("out of memory");
@@ -277,6 +270,7 @@ int pz_fill(pz_source *src, size_t need) {
     }
     if (feof(src->file)) /* reading a terminal again would wait for more input */
         return 0;
+    src->no_marker = 0;
     size_t have = fread(src->buf + src->avail, 1, PZ_BUF_SIZE - src->avail, src->file);
     src->avail += have;
     src->total += have;
@@ -338,7 +332,7 @@ static int inflate_member(pz_source *src, FILE *fout, pz_member *member, uint8_t
                         return 0;
                     continue;
                 }
-                if (src->inflater->ring.failed)
+                if (pz_ring_has_failed(&src->inflater->ring))
                     return -1;
             } else if (pz_fill(src, 1))
                 return -1;
@@ -386,13 +380,20 @@ static int inflate_members(pz_source *src, FILE *fout, int32_t threads, zng_stre
     int found;
 
     while ((found = next_header(src, &header)) == 1) {
-        pz_member member = {0};
+        pz_member member;
         member.strm = strm;
+        member.strm_active = 0;
+        member.window_len = 0; /* clearing the window would be slow for small members */
+        member.crc = 0;
+        member.total = 0;
         src->next += header.size;
         src->avail -= header.size;
-        if (threads > 1 && src->inflater == NULL &&
-            (header.block_size || find_marker(src->next, src->avail) != NULL))
-            start_threads(src, threads);
+        if (threads > 1 && src->inflater == NULL) {
+            if (header.block_size || (!src->no_marker && find_marker(src->next, src->avail) != NULL))
+                start_threads(src, threads);
+            else
+                src->no_marker = 1; /* searching again for each small member would be slow */
+        }
         if (inflate_member(src, fout, &member, out_buf, totals) || pz_fill(src, 8))
             return -1;
         if (src->avail < 8)
@@ -432,6 +433,8 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
         pz_error("warning: trailing junk was ignored");
         status = 1;
     }
+    if (status < 0 && src->inflater != NULL && !pz_ring_is_finished(&src->inflater->ring))
+        pz_exit_if_stdin(src->file);
     if (src->inflater != NULL)
         stop_threads(src->inflater, 1);
     return status;

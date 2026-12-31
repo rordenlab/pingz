@@ -24,6 +24,14 @@ void pz_remove_partial(void) {
         unlink(partial_index);
 }
 
+void pz_exit_if_stdin(FILE *fin) {
+    if (fin != stdin)
+        return;
+    fflush(stdout);
+    pz_remove_partial();
+    _exit(1);
+}
+
 static char *join(const char *first, size_t first_len, const char *second) {
     size_t second_size = strlen(second) + 1;
     char *result = malloc(first_len + second_size);
@@ -244,31 +252,17 @@ static int finish_output(FILE *fout, const char *output, const struct stat *inpu
     return status;
 }
 
-/* ===========================================================================
- * Compress to fout, and write an index next to it. The index is created first, so that nothing is
- * compressed if that fails.
- */
-static int deflate_indexed(FILE *fin, FILE *fout, const char *path, const struct stat *info, pz_options *opts,
-                           const pz_settings *settings) {
-    pz_index index = {0};
-    char *name = settings->index_name ? join("", 0, settings->index_name) : join(path, strlen(path), ".gzidx");
-    FILE *findex = create_output(name, info, settings->force);
-    int status = -1;
+/* Create the index of a file that will be written to fout. *name is set to its allocated name. */
+static FILE *create_index(const char *path, FILE *fout, const struct stat *input, const pz_settings *settings,
+                          char **name) {
+    struct stat output, existing;
 
-    if (findex != NULL) {
-        partial_index = name;
-        opts->index = &index;
-        status = pz_deflate(fin, fout, opts);
-        if (status == 0 && fflush(fout) != 0)
-            status = pz_error("write error: %s", strerror(errno));
-        if (status == 0)
-            pz_write_index(findex, &index, opts->block_size);
-        status = finish_output(findex, name, info, 0, settings->sync, status);
-        partial_index = NULL;
+    *name = settings->index_name ? join("", 0, settings->index_name) : join(path, strlen(path), ".gzidx");
+    if (fstat(fileno(fout), &output) == 0 && lstat(*name, &existing) == 0 && SAME_FILE(&output, &existing)) {
+        pz_error("skipping: the index would replace the output");
+        return NULL;
     }
-    free(index.offsets);
-    free(name);
-    return status;
+    return create_output(*name, input, settings->force);
 }
 
 /* ===========================================================================
@@ -285,6 +279,9 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
     char *output = NULL;
     char *name = NULL;
     char *comment = NULL;
+    char *index_name = NULL;
+    FILE *findex = NULL;
+    pz_index index = {0};
     int status = 0;
 
     if (settings->decompress || settings->list) {
@@ -334,19 +331,34 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
         status = pz_inflate(&src, fout, settings->deflate.threads, pass_through, &totals);
         if (settings->list && status >= 0)
             print_totals(path, settings, &header, &totals);
-    } else if (settings->index)
-        status = deflate_indexed(fin, fout, path, info, &opts, settings);
-    else
-        status = pz_deflate(fin, fout, &opts);
+    } else {
+        if (settings->index) {
+            findex = create_index(path, fout, info, settings, &index_name);
+            opts.index = &index;
+            partial_index = findex ? index_name : NULL;
+            status = findex ? 0 : -1;
+        }
+        if (status == 0)
+            status = pz_deflate(fin, fout, &opts);
+        if (status == 0 && findex != NULL) {
+            pz_write_index(findex, &index);
+            if (ferror(findex) || fflush(findex) != 0)
+                status = pz_error("write error: %s", strerror(errno));
+        }
+    }
     if (fout != NULL)
         status = finish_output(fout, output, info, settings->restore & PZ_TIME ? header.mtime : 0, settings->sync,
                                status);
-    partial_output = NULL;
+    if (findex != NULL)
+        status = finish_output(findex, index_name, info, 0, settings->sync, status);
+    partial_output = partial_index = NULL;
 
 done:
     free(output);
     free(name);
     free(comment);
+    free(index_name);
+    free(index.offsets);
     free(src.buf);
     return status;
 }

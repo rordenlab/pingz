@@ -39,7 +39,8 @@ static void show_help(void) {
     printf("Usage: pingz [options] [files ...]\n\n"
            "Compress files in place, adding the suffix .gz, or stdin to stdout. The options are those of pigz.\n\n"
            "  -0 to -9, --fast, --best : compression level (default 6)\n"
-           "  -b, --blocksize n    : block size in KiB (default 1024, or 128 with --no-index)\n"
+           "  -b, --blocksize n    : block size in KiB (default 1024, or 128 with --no-index).\n"
+           "                         By default, blocks in NIfTI images hold whole volumes or slices\n"
            "  -c, --stdout         : write to standard output, keep files\n"
            "  -C, --comment text   : store a comment in the header\n"
            "  -d, --decompress     : decompress\n"
@@ -242,7 +243,6 @@ int main(int argc, char **argv) {
     pz_settings settings = {0};
     char pending = 0;
     int num_files = 0;
-    int first_after_dashes = argc;
     int status = 0;
 
 #ifndef _WIN32
@@ -274,11 +274,10 @@ int main(int argc, char **argv) {
     /* Options apply to all files, wherever they are. Files are moved to the front of argv. */
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0 && !pending) {
-            first_after_dashes = num_files;
             while (++i < argc)
                 argv[num_files++] = argv[i];
         } else if (!parse_argument(&settings, argv[i], &pending))
-            argv[num_files++] = argv[i];
+            argv[num_files++] = strcmp(argv[i], "-") == 0 ? NULL : argv[i]; /* NULL is stdin */
     }
     if (pending)
         usage_error("missing parameter at the end of", "arguments");
@@ -291,8 +290,8 @@ int main(int argc, char **argv) {
     }
     if (settings.index && !settings.decompress && !settings.list) {
         int to_stdout = num_files == 0 || settings.to_stdout;
-        for (int i = 0; i < num_files && i < first_after_dashes; i++)
-            to_stdout |= strcmp(argv[i], "-") == 0;
+        for (int i = 0; i < num_files; i++)
+            to_stdout |= argv[i] == NULL;
         if (!deflate->independent)
             usage_error("cannot be combined with --no-index", "--index");
         if (settings.index_name == NULL && to_stdout)
@@ -300,8 +299,10 @@ int main(int argc, char **argv) {
         if (settings.index_name != NULL && (num_files > 1 || settings.recurse))
             usage_error("cannot index several files in one", settings.index_name);
     }
-    if (deflate->block_size == 0)
+    if (deflate->block_size == 0) {
         deflate->block_size = (deflate->independent ? 1024 : 128) * 1024;
+        deflate->fit_images = deflate->independent && !deflate->rsyncable;
+    }
     if (deflate->threads == 0) {
         deflate->threads = pz_num_processors();
         if (deflate->threads < 1 || deflate->threads > PZ_MAX_THREADS)
@@ -316,10 +317,8 @@ int main(int argc, char **argv) {
 #endif
     SET_BINARY_MODE(stdin);
     SET_BINARY_MODE(stdout);
-    for (int i = 0; i < num_files; i++) {
-        int is_stdin = i < first_after_dashes && strcmp(argv[i], "-") == 0;
-        status |= pz_process(is_stdin ? NULL : argv[i], &settings);
-    }
+    for (int i = 0; i < num_files; i++)
+        status |= pz_process(argv[i], &settings);
     if (num_files == 0)
         status = pz_process(NULL, &settings);
     if (fclose(stdout) != 0 && status == 0) {

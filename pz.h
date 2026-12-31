@@ -30,6 +30,7 @@ typedef struct pz_index_s {
     uint64_t *offsets;
     size_t num_blocks;
     size_t max_blocks;
+    uint32_t block_size;
     uint64_t compressed_size;
     uint64_t original_size;
 } pz_index;
@@ -40,6 +41,7 @@ typedef struct pz_options_s {
     int32_t threads;
     uint32_t block_size;    /* uncompressed bytes per block */
     int independent;        /* blocks can be decompressed alone */
+    int fit_images;         /* adjust the block size to volumes or slices if the input is NIfTI */
     int rsyncable;          /* the input's content decides where blocks end */
     pz_header header;       /* name, comment and mtime to store */
     pz_index *index;        /* filled in if not NULL. The caller frees the offsets. */
@@ -52,6 +54,7 @@ typedef struct pz_source_s {
     uint8_t *next;
     size_t avail;
     uint64_t total;         /* bytes read from file */
+    int no_marker;          /* the buffer has been searched for markers, see pz_inflate.c */
     struct pz_inflater_s *inflater; /* if not NULL, its threads read the file */
 } pz_source;
 
@@ -71,12 +74,17 @@ int pz_error(const char *format, ...);
 void pz_put_le(FILE *fout, uint64_t value, int bytes);
 uint32_t pz_get_le(const uint8_t *src, int bytes);
 /* Write a .gzidx file, as read by indexed_gzip and rapidgzip. The caller checks ferror. */
-void pz_write_index(FILE *fout, const pz_index *index, uint32_t block_size);
+void pz_write_index(FILE *fout, const pz_index *index);
 /* Write a gzip header and return its length. The block lengths are only stored if they are not 0. The
  * caller checks ferror. */
 size_t pz_write_header(FILE *fout, const pz_header *header, int32_t level);
 /* Parse a gzip header. Strings point into buf. Returns 0, or -1 if it is damaged or longer than len. */
 int pz_read_header(const uint8_t *buf, size_t len, pz_header *header);
+
+/* If data is the start of a NIfTI file, set first_block to the size of its header, change block_size to
+ * the size of a whole number of volumes or slices. */
+#define PZ_NIFTI_SIZE 540
+void pz_fit_nifti(const uint8_t *data, size_t len, uint32_t *first_block, uint32_t *block_size);
 
 /* Compress fin to fout as one gzip member. Returns 0, or -1 after reporting an error.
  * The caller flushes and closes fout. */
@@ -113,6 +121,8 @@ typedef struct pz_settings_s {
 int pz_process(const char *path, const pz_settings *settings);
 /* Remove an unfinished output file. Safe to call from a signal handler. */
 void pz_remove_partial(void);
+/* After an error, exit if fin is stdin. A thread that waits for data from a pipe cannot be stopped. */
+void pz_exit_if_stdin(FILE *fin);
 /* Return the part of path after the last separator */
 const char *pz_base_name(const char *path);
 

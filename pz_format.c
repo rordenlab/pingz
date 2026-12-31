@@ -1,4 +1,4 @@
-/* pz_format.c -- gzip headers
+/* pz_format.c -- gzip headers, indexes and the layout of NIfTI images
  * Copyright (C) 2026 pingz contributors
  * For conditions of distribution and use, see copyright notice in LICENSE.md
  */
@@ -60,13 +60,13 @@ size_t pz_write_header(FILE *fout, const pz_header *header, int32_t level) {
     return 10 + (header->block_size ? 15 : 0) + name_size + comment_size;
 }
 
-void pz_write_index(FILE *fout, const pz_index *index, uint32_t block_size) {
+void pz_write_index(FILE *fout, const pz_index *index) {
     fputs("GZIDX", fout);
     pz_put_le(fout, 1, 1); /* version */
     pz_put_le(fout, 0, 1); /* flags */
     pz_put_le(fout, index->compressed_size, 8);
     pz_put_le(fout, index->original_size, 8);
-    pz_put_le(fout, block_size, 4);
+    pz_put_le(fout, index->block_size, 4);
     pz_put_le(fout, PZ_WINDOW_SIZE, 4);
     pz_put_le(fout, index->num_blocks, 4);
     for (size_t i = 0; i < index->num_blocks; i++) {
@@ -129,4 +129,70 @@ int pz_read_header(const uint8_t *buf, size_t len, pz_header *header) {
     }
     header->size = (size_t)(next - buf);
     return 0;
+}
+
+/* ===========================================================================
+ * NIfTI
+ */
+
+/* Read a signed number in either byte order */
+static int64_t get_int(const uint8_t *src, int bytes, int big_endian) {
+    uint64_t value = 0;
+
+    for (int i = 0; i < bytes; i++)
+        value = value << 8 | src[big_endian ? i : bytes - 1 - i];
+    int unused = 64 - 8 * bytes;
+    return (int64_t)(value << unused) >> unused;
+}
+
+/* Return size times count, or 0 if that is not positive or implausibly large */
+static uint64_t multiply(uint64_t size, int64_t count) {
+    return count > 0 && size <= (UINT64_MAX >> 1) / (uint64_t)count ? size * (uint64_t)count : 0;
+}
+
+void pz_fit_nifti(const uint8_t *data, size_t len, uint32_t *first_block, uint32_t *block_size) {
+    int64_t dims[8];
+    int64_t bits, offset;
+    int big_endian = len > 0 && data[0] == 0;
+
+    if (len >= 352 && get_int(data, 4, big_endian) == 348 && memcmp(data + 344, "n+1", 4) == 0) {
+        uint32_t offset_bits = (uint32_t)get_int(data + 108, 4, big_endian);
+        float float_offset;
+        memcpy(&float_offset, &offset_bits, sizeof(float_offset));
+        if (!(float_offset >= 0 && float_offset <= PZ_MAX_BLOCK))
+            return;
+        offset = (int64_t)float_offset;
+        bits = get_int(data + 72, 2, big_endian);
+        for (int i = 0; i < 8; i++)
+            dims[i] = get_int(data + 40 + 2 * i, 2, big_endian);
+    } else if (len >= 540 && get_int(data, 4, big_endian) == 540 && memcmp(data + 4, "n+2", 4) == 0) {
+        offset = get_int(data + 168, 8, big_endian);
+        bits = get_int(data + 14, 2, big_endian);
+        for (int i = 0; i < 8; i++)
+            dims[i] = get_int(data + 16 + 8 * i, 8, big_endian);
+    } else
+        return;
+    if (offset < 352 || dims[0] < 1 || dims[0] > 7 || bits < 8 || bits % 8 != 0)
+        return;
+
+    uint64_t slice = 0;
+    uint64_t volume = 0;
+    uint64_t size = (uint64_t)bits / 8;
+    for (int i = 1; i <= 7; i++) {
+        size = multiply(size, i <= dims[0] ? dims[i] : 1);
+        if (i == 2)
+            slice = size;
+        if (i == 3)
+            volume = size;
+    }
+    if (size <= *block_size) /* invalid, or too small to divide */
+        return;
+    uint64_t unit = volume <= 2 * (uint64_t)*block_size ? volume : slice;
+    if (unit > 2 * (uint64_t)*block_size)
+        return;
+    uint32_t fitted = (uint32_t)((*block_size + unit / 2) / unit * unit);
+    if (offset > fitted)
+        return;
+    *first_block = (uint32_t)offset;
+    *block_size = fitted;
 }

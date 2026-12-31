@@ -45,6 +45,10 @@ install(TARGETS pingz DESTINATION ${CMAKE_INSTALL_BINDIR})
 
 if(PINGZ_TESTS)
     enable_testing()
+    add_executable(test_nifti test/nifti.c pz_format.c)
+    target_include_directories(test_nifti PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(test_nifti PRIVATE zlib-ng::zlib)
+    add_test(NAME nifti COMMAND test_nifti)
     foreach(name roundtrip options)
         add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -DPINGZ=$<TARGET_FILE:pingz>
             -DWORK=${CMAKE_CURRENT_BINARY_DIR}/${name} -P ${CMAKE_CURRENT_SOURCE_DIR}/test/${name}.cmake)
