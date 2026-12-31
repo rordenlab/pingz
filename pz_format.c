@@ -12,6 +12,8 @@
 
 #include <string.h>
 
+#include <zlib-ng.h>
+
 #include "pz.h"
 
 #define FLAG_HCRC 2
@@ -72,7 +74,6 @@ static void read_extra(const uint8_t *next, const uint8_t *end, pz_header *heade
         if (len > (size_t)(end - data))
             return;
         if (next[0] == 'P' && next[1] == 'Z' && len == 9 && data[0] == 1) {
-            header->first_block = pz_get_le(data + 1, 4);
             header->block_size = pz_get_le(data + 5, 4);
         }
         next = data + len;
@@ -102,7 +103,7 @@ int pz_read_header(const uint8_t *buf, size_t len, pz_header *header) {
     if ((buf[3] & FLAG_COMMENT) && (header->comment = get_string(&next, end)) == NULL)
         return -1;
     if (buf[3] & FLAG_HCRC) {
-        if (end - next < 2)
+        if (end - next < 2 || pz_get_le(next, 2) != (zng_crc32_z(0, buf, (size_t)(next - buf)) & 0xffff))
             return -1;
         next += 2;
     }

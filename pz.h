@@ -20,7 +20,7 @@ typedef struct pz_header_s {
     const char *name;       /* NULL if absent */
     const char *comment;    /* NULL if absent */
     uint32_t mtime;         /* 0 if unknown */
-    uint32_t first_block;   /* uncompressed block lengths, 0 if not described */
+    uint32_t first_block;   /* uncompressed block lengths, 0 if not described. Only block_size is read. */
     uint32_t block_size;
     size_t size;            /* bytes used by the header itself */
 } pz_header;
@@ -38,10 +38,11 @@ typedef struct pz_options_s {
 /* A file being decompressed, with the part that has been read but not used */
 typedef struct pz_source_s {
     FILE *file;
-    uint8_t *buf;           /* PZ_BUF_SIZE bytes */
+    uint8_t *buf;           /* at least PZ_BUF_SIZE bytes */
     uint8_t *next;
     size_t avail;
     uint64_t total;         /* bytes read from file */
+    struct pz_inflater_s *inflater; /* if not NULL, its threads read the file */
 } pz_source;
 
 typedef struct pz_totals_s {
@@ -68,11 +69,12 @@ int pz_read_header(const uint8_t *buf, size_t len, pz_header *header);
  * The caller flushes and closes fout. */
 int pz_deflate(FILE *fin, FILE *fout, const pz_options *opts);
 
-/* Read more input if fewer than PZ_BUF_SIZE / 2 bytes are available. Returns 0, or -1 after an error. */
-int pz_fill(pz_source *src);
+/* Read until at least need bytes are available, or the file ends. need is at most PZ_BUF_SIZE / 2.
+ * Returns 0, or -1 after an error. */
+int pz_fill(pz_source *src, size_t need);
 /* Decompress all gzip members to fout, or only check them if fout is NULL. With pass_through, data that
  * is not compressed is copied. Returns as pz_deflate, or 1 after a warning. */
-int pz_inflate(pz_source *src, FILE *fout, int pass_through, pz_totals *totals);
+int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz_totals *totals);
 
 typedef struct pz_settings_s {
     pz_options deflate;

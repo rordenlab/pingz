@@ -208,7 +208,7 @@ static int read_trailer(pz_source *src, size_t header_size, pz_totals *totals) {
             src->total = (uint64_t)ftello(src->file);
             break;
         }
-        if (pz_fill(src))
+        if (pz_fill(src, 1))
             return -1;
     }
     if (src->total < header_size + 10)
@@ -260,7 +260,7 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
         src.buf = src.next = malloc(PZ_BUF_SIZE);
         if (src.buf == NULL)
             return pz_error("out of memory");
-        status = pz_fill(&src);
+        status = pz_fill(&src, PZ_BUF_SIZE / 2);
         if (status == 0 && pz_read_header(src.next, src.avail, &header) != 0 && (list_only || !pass_through))
             status = pz_error("skipping: %s", describe_format(&src));
         /* The header's strings are in the input buffer, which will be reused */
@@ -299,7 +299,7 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
     if (pz_verbosity > 1 && !settings->list)
         fprintf(stderr, "%s to %s\n", path ? path : "<stdin>", output ? output : fout ? "<stdout>" : "<none>");
     if (settings->decompress) {
-        status = pz_inflate(&src, fout, pass_through, &totals);
+        status = pz_inflate(&src, fout, settings->deflate.threads, pass_through, &totals);
         if (settings->list && status >= 0)
             print_totals(path, settings, &header, &totals);
     } else

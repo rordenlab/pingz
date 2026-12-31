@@ -31,7 +31,7 @@ endif()
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
-add_executable(pingz pingz.c pz_deflate.c pz_file.c pz_format.c pz_inflate.c)
+add_executable(pingz pingz.c pz_deflate.c pz_file.c pz_format.c pz_inflate.c pz_ring.c)
 target_compile_definitions(pingz PRIVATE PINGZ_VERSION="${PROJECT_VERSION}")
 target_link_libraries(pingz PRIVATE zlib-ng::zlib Threads::Threads)
 if(MSVC)

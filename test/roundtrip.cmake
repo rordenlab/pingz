@@ -62,6 +62,14 @@ foreach(mode "" --no-index)
     endforeach()
 endforeach()
 
+# Stored data that contains markers must not be cut there
+run(ok blocks marked.gz ${PINGZ} -b 32)
+run(ok marked.gz stored.gz ${PINGZ} -0 -b 32)
+foreach(threads 1 4)
+    run(ok stored.gz stored.out ${PINGZ} -d -p ${threads})
+    same(marked.gz stored.out)
+endforeach()
+
 # Concatenated members
 execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/byte.gz ${WORK}/blocks.gz ${WORK}/byte.gz
     OUTPUT_FILE ${WORK}/members.gz)
