@@ -24,6 +24,7 @@
 #define FLAG_COMMENT 16
 #define FLAG_RESERVED 0xe0
 #define BLOCKS_ID 0x5a50 /* "PZ" */
+#define BGZF_ID 0x4342 /* "BC" */
 
 #define ZIP_LOCAL_SIZE 30       /* without the name and extra field */
 #define ZIP_ENCRYPTED 1
@@ -185,7 +186,8 @@ static void read_extra(const uint8_t *next, const uint8_t *end, pz_header *heade
             if (id == BLOCKS_ID && len == 9 && data[0] == 1) {
                 header->first_block = pz_get_le(data + 1, 4);
                 header->block_size = pz_get_le(data + 5, 4);
-            }
+            } else if (id == BGZF_ID && len == 2)
+                header->member_size = pz_get_le(data, 2) + 1;
         } else if (id == ZIP64_ID) {
             header->zip64 = 1;
             /* Only has the lengths that do not fit in the header */
@@ -302,6 +304,12 @@ const uint8_t *pz_find_marker(const uint8_t *data, size_t len, size_t marker_siz
     return NULL;
 }
 
+int pz_has_data(const uint8_t *data, size_t len) {
+    while (len > 0 && data[len - 1] == 0)
+        len--;
+    return len > 0;
+}
+
 int pz_add_to_index(pz_index *index, uint64_t compressed, uint64_t original) {
     if (index->num_blocks == index->max_blocks) {
         size_t max_blocks = index->max_blocks ? 2 * index->max_blocks : 256;
@@ -331,6 +339,12 @@ void pz_write_index(FILE *fout, const pz_index *index) {
         pz_put_le(fout, index->offsets[2 * i + 1], 8);
         pz_put_le(fout, 0, 2); /* starts at bit 0, and has no window as it needs no earlier data */
     }
+}
+
+void pz_write_gzi(FILE *fout, const pz_index *index) {
+    pz_put_le(fout, index->num_blocks ? index->num_blocks - 1 : 0, 8);
+    for (size_t i = 2; i < 2 * index->num_blocks; i++) /* the first block is implied */
+        pz_put_le(fout, index->offsets[i], 8);
 }
 
 /* Return the string at *next and move *next past it, or return NULL if it does not end before end */

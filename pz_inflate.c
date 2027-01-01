@@ -417,8 +417,8 @@ static int copy(pz_source *src, FILE *fout) {
  * Decompression
  */
 
-static int write_output(const pz_source *src, pz_totals *totals, FILE *fout, const uint8_t *data, size_t len,
-                        uint32_t check) {
+int pz_write_output(const pz_source *src, pz_totals *totals, FILE *fout, const uint8_t *data, size_t len,
+                    uint32_t check) {
     pz_buffer *output = src->output;
 
     if (output != NULL) {
@@ -456,7 +456,7 @@ static int inflate_member(pz_source *src, FILE *fout, int32_t threads, zng_strea
                     uint32_t check = segment->check;
                     if (src->format != src->inflater->file.format) /* zip or zlib after a gzip member */
                         check = pz_checksum(src->format, segment->out, segment->out_len);
-                    if (write_output(src, totals, fout, segment->out, segment->out_len, check))
+                    if (pz_write_output(src, totals, fout, segment->out, segment->out_len, check))
                         return -1;
                     size_t used = segment->in_len - segment->unused;
                     src->next += used;
@@ -499,7 +499,7 @@ static int inflate_member(pz_source *src, FILE *fout, int32_t threads, zng_strea
         src->next += src->avail - strm->avail_in;
         src->avail = strm->avail_in;
         size_t have = PZ_BUF_SIZE - strm->avail_out;
-        if (write_output(src, totals, fout, out_buf, have, pz_checksum(src->format, out_buf, have)))
+        if (pz_write_output(src, totals, fout, out_buf, have, pz_checksum(src->format, out_buf, have)))
             return -1;
     }
     return 0;
@@ -554,10 +554,18 @@ static int check_trailer(pz_source *src, const pz_header *header, const pz_total
 static int inflate_members(pz_source *src, FILE *fout, int32_t threads, zng_stream *strm, uint8_t *out_buf,
                            pz_totals *totals) {
     pz_header header;
+    int tried_bgzf = 0;
     int found;
 
     while ((found = next_header(src, &header)) == 1 && header.method == Z_DEFLATED) {
         src->format = header.format;
+        src->bgzf = header.member_size != 0;
+        if (header.member_size && threads > 1 && src->inflater == NULL && !tried_bgzf) {
+            tried_bgzf = 1; /* it may use no input, and starting threads for each part of a mixed file is slow */
+            if (pz_inflate_bgzf(src, fout, threads, totals))
+                return -1;
+            continue;
+        }
         pz_totals member = {.check = pz_checksum(header.format, NULL, 0)};
         src->next += header.size;
         src->avail -= header.size;
@@ -604,6 +612,9 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
         status = pz_error("corrupt: damaged or unsupported header");
     else if (status == 0 && pass_through)
         status = copy(src, fout);
+    else if (status == 0 && src->bgzf && pz_has_data(src->next, src->avail))
+        /* BGZF has so many headers that this is more likely a damaged one. pigz ignores the rest. */
+        status = pz_error("corrupt: damaged header, or other data after a BGZF member");
     else if (status == 0 && src->avail && pz_verbosity > 1) {
         pz_error("warning: trailing junk was ignored");
         status = 1;

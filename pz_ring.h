@@ -6,6 +6,8 @@
 #ifndef PZ_RING_H_
 #define PZ_RING_H_
 
+#include <stdio.h>
+
 #include "pz_port.h"
 
 /* Jobs are numbered from 0. At most size of them are in use at once, so the caller can keep job n in
@@ -53,5 +55,20 @@ int pz_ring_wait_link(pz_ring *ring, uint64_t number, int wait);
 /* Writer: wait for the next job in order. Returns 0 if there are no more. */
 int pz_ring_wait_done(pz_ring *ring, uint64_t *number);
 void pz_ring_release(pz_ring *ring);
+
+/* What the threads of pz_ring_run do. All functions get state, and report their own errors. */
+typedef struct pz_tasks_s {
+    pz_ring *ring;          /* not initialized */
+    void *state;
+    FILE *fin;              /* what read waits for, or NULL */
+    /* Returns 1, 0 if there are no more jobs, or -1 after an error. Element number + 1 is free too. */
+    int (*read)(void *state, uint64_t number);
+    pz_thread_ret (PZ_THREAD_CALL *work)(void *state); /* loops over pz_ring_start and pz_ring_done */
+    int (*write)(void *state, uint64_t number); /* returns 0, or -1 after an error */
+} pz_tasks;
+
+/* Read on the calling thread, work on up to max_workers threads, and write on another. Returns 0, or -1 after
+ * an error. */
+int pz_ring_run(pz_tasks *tasks, uint64_t size, int32_t max_workers);
 
 #endif /* PZ_RING_H_ */

@@ -75,6 +75,36 @@ static void save(const char *path, const uint8_t *buf, size_t len, int copies) {
     fclose(out);
 }
 
+static void put_le(FILE *out, uint32_t value, int bytes) {
+    for (; bytes > 0; bytes--, value >>= 8)
+        fputc((int)(value & 0xff), out);
+}
+
+/* Write BGZF members that are not compressed, and the empty one that ends a file */
+static void write_bgzf(FILE *out, const uint8_t *data, size_t size) {
+    size_t len;
+
+    do {
+        uint32_t crc = 0xffffffff;
+        len = size < 65280 ? size : 65280;
+        for (size_t i = 0; i < len; i++) {
+            crc ^= data[i];
+            for (int bit = 0; bit < 8; bit++)
+                crc = crc >> 1 ^ (0xedb88320 & (0 - (crc & 1)));
+        }
+        fwrite("\x1f\x8b\10\4\0\0\0\0\0\xff\6\0BC\2", 1, 16, out);
+        put_le(out, (uint32_t)len + 30, 2);
+        put_le(out, 1, 1);
+        put_le(out, (uint32_t)len, 2);
+        put_le(out, ~(uint32_t)len, 2);
+        fwrite(data, 1, len, out);
+        put_le(out, ~crc, 4);
+        put_le(out, (uint32_t)len, 4);
+        data += len;
+        size -= len;
+    } while (len);
+}
+
 int main(void) {
     static const int16_t dims[8] = {4, 64, 64, 36, VOLUMES, 1, 1, 1};
     static const uint8_t marker[9] = {0, 0, 0xff, 0xff, 0, 0, 0, 0xff, 0xff};
@@ -120,6 +150,18 @@ int main(void) {
     check("short second member", path, joined, size + 1000);
     free(first);
     free(joined);
+
+    /* Joined BGZF files have empty members in the middle. With any other member, there are no blocks. */
+    FILE *out = fopen(path, "wb");
+    write_bgzf(out, data, SIZE);
+    write_bgzf(out, data, SIZE);
+    fclose(out);
+    check("BGZF", path, data, 2 * SIZE);
+    out = fopen(path, "wb");
+    write_bgzf(out, data, SIZE);
+    fwrite(packed, 1, len, out);
+    fclose(out);
+    check("BGZF and another", path, data, 2 * SIZE);
 
     /* Damage in a volume that is not read does not matter */
     pingz_file *file;

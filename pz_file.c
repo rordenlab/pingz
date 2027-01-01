@@ -14,7 +14,7 @@
 #include "pz.h"
 #include "pz_port.h"
 
-static const char *const compressed_suffixes[] = {".gz", "-gz", ".tgz", ".z", "-z", "_z", ".Z", ".zz", "-zz",
+static const char *const compressed_suffixes[] = {".gz", "-gz", ".tgz", ".bgz", ".z", "-z", "_z", ".Z", ".zz", "-zz",
                                                   ".zip", ".ZIP", NULL};
 static char *volatile partial_output;
 static char *volatile partial_index;
@@ -262,12 +262,14 @@ static int finish_output(FILE *fout, const char *output, const struct stat *inpu
     return status;
 }
 
-/* Create the index of a file that will be written to fout. *name is set to its allocated name. */
+/* Create the index of path, which is open as fout. *name is set to its allocated name. By default, that is
+ * where bgzip or pingz_open looks. */
 static FILE *create_index(const char *path, FILE *fout, const struct stat *input, const pz_settings *settings,
                           char **name) {
     struct stat output, existing;
 
-    *name = settings->index_name ? join("", 0, settings->index_name) : join(path, strlen(path), ".gzidx");
+    *name = settings->index_name ? join("", 0, settings->index_name)
+                                 : join(path, strlen(path), settings->deflate.bgzf ? ".gzi" : "idx");
     if (fstat(fileno(fout), &output) == 0 && lstat(*name, &existing) == 0 && SAME_FILE(&output, &existing)) {
         pz_error("skipping: the index would replace the output");
         return NULL;
@@ -353,14 +355,14 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
             print_totals(path, settings, &header, &totals);
     } else {
         if (settings->index) {
-            findex = create_index(path, fout, info, settings, &index_name);
+            findex = create_index(output, fout, info, settings, &index_name);
             opts.index = &index;
             status = findex ? 0 : -1;
         }
         if (status == 0)
             status = pz_deflate(fin, fout, &opts);
         if (status == 0 && findex != NULL) {
-            pz_write_index(findex, &index);
+            (opts.bgzf ? pz_write_gzi : pz_write_index)(findex, &index);
             if (ferror(findex) || fflush(findex) != 0)
                 status = pz_error("write error: %s", strerror(errno));
         }

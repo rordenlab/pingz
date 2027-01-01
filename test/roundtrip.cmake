@@ -85,6 +85,31 @@ foreach(threads 1 4)
     same(marked.gz stored.out)
 endforeach()
 
+# BGZF. Compressed data does not get smaller, so that it needs stored blocks.
+foreach(name empty byte blocks marked.gz)
+    foreach(level 1 6)
+        run(ok ${name} bgzf.gz ${PINGZ} --bgzf -${level} -p 1)
+        run(ok ${name} threads.gz ${PINGZ} --bgzf -${level} -p 8)
+        same(bgzf.gz threads.gz)
+        foreach(threads 1 8)
+            run(ok bgzf.gz bgzf.out ${PINGZ} -d -p ${threads})
+            same(${name} bgzf.out)
+        endforeach()
+    endforeach()
+endforeach()
+
+# Another kind of member between two BGZF files
+run(ok blocks bgzf.gz ${PINGZ} --bgzf)
+execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/bgzf.gz ${WORK}/byte.gz ${WORK}/bgzf.gz OUTPUT_FILE ${WORK}/members.gz)
+file(WRITE ${WORK}/members "${text}x${text}")
+run(ok members.gz members.out ${PINGZ} -d -p 8)
+same(members members.out)
+
+# The rest of a BGZF file after a damaged header must not count as trailing junk
+execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/bgzf.gz ${WORK}/byte ${WORK}/bgzf.gz OUTPUT_FILE ${WORK}/members.gz)
+run(fail members.gz out ${PINGZ} -d -p 1)
+run(fail members.gz out ${PINGZ} -d -p 8)
+
 # Concatenated members
 execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/byte.gz ${WORK}/blocks.gz ${WORK}/byte.gz
     OUTPUT_FILE ${WORK}/members.gz)

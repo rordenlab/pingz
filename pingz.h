@@ -28,8 +28,8 @@ extern "C" {
 /* Decompress a whole gzip file to memory in one pass, and verify its checksum. Sets data, to be released with
  * pingz_free, and its length. If there is more than max_len, fails without using a larger buffer than
  * that; 0 is no limit. Threads need memory too, usually a few MiB each. With threads 0, use all processors.
- * Files from pingz use several threads, and those from pigz if there are at least 4. Joined gzip files are
- * read as one; other data after them is ignored in most cases. Returns PINGZ_OK or an error. */
+ * Files from pingz and BGZF files use several threads, and those from pigz if there are at least 4. Joined
+ * gzip files are read as one; other data after them is ignored in most cases. Returns PINGZ_OK or an error. */
 PINGZ_API int pingz_read_file(const char *path, void **data, size_t *len, size_t max_len, int threads);
 PINGZ_API void pingz_free(void *data);
 
@@ -42,8 +42,8 @@ PINGZ_API int pingz_open(pingz_file **file, const char *path, int threads);
  * less at the end of the data, or an error. Several threads may call this for the same file.
  *
  * In a file with independent blocks, this only decompresses the blocks it needs. The first call for data
- * after the first block finds the blocks: with the index that pingz --index wrote to <path>idx, or else by reading
- * the whole compressed file. The checksum is not
+ * after the first block finds the blocks: in BGZF from the size that each stores, and otherwise with the index
+ * that pingz --index wrote to <path>idx, or else by reading the whole compressed file. The checksum is not
  * verified. Each call decompresses again, so read large parts.
  *
  * Any other file is decompressed in order, from the start if offset is before the end of the previous
@@ -52,8 +52,8 @@ PINGZ_API int64_t pingz_read_at(pingz_file *file, void *buf, size_t len, uint64_
 PINGZ_API void pingz_close(pingz_file *file);
 
 /* Write header, followed by data, to a gzip file, as the command pingz -n would. Replaces an existing file.
- * Blocks in NIfTI images hold whole volumes or slices. The level is 0 to 9. After an error, the file is
- * removed. */
+ * Blocks in NIfTI images hold whole volumes or slices. Cannot write BGZF. The level is 0 to 9. After an
+ * error, the file is removed. */
 PINGZ_API int pingz_write(const char *path, const void *header, size_t header_len, const void *data, size_t len,
                           int level, int threads);
 

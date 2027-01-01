@@ -16,10 +16,14 @@
 #define PZ_MAX_BLOCK (1024 * 1024 * 1024)
 #define PZ_MAX_THREADS 1024
 #define PZ_MARKER_SIZE 9        /* of the marker between independent blocks */
+#define PZ_BGZF_SIZE 65536      /* the largest BGZF member, and the most data in it */
+#define PZ_BGZF_BLOCK 65280     /* data per member, as in bgzip: even a stored block then fits */
 
 #define PZ_ZIP_LOCAL 0x04034b50
 #define PZ_ZIP_CENTRAL 0x02014b50
 #define PZ_ZIP_DESCRIPTOR 0x08074b50
+
+struct zng_stream_s;
 
 typedef struct pz_totals_s {
     uint64_t in;            /* compressed data, without headers and trailers */
@@ -37,6 +41,7 @@ typedef struct pz_header_s {
     uint32_t mtime;         /* 0 if unknown */
     uint32_t first_block;   /* uncompressed block lengths, 0 if not described */
     uint32_t block_size;
+    uint32_t member_size;   /* of a BGZF member, or 0. Only set by reading. */
     pz_format format;
     int method;             /* only set by reading: 8 is deflate, 256 is encrypted or above 255 */
     /* Only set by reading a zip header */
@@ -67,6 +72,7 @@ typedef struct pz_options_s {
     uint32_t block_size;    /* uncompressed bytes per block */
     int independent;        /* blocks can be decompressed alone */
     int fit_images;         /* adjust the block size to volumes or slices if the input is NIfTI */
+    int bgzf;               /* write BGZF. block_size must be a multiple of PZ_BGZF_BLOCK. */
     int rsyncable;          /* the input's content decides where blocks end */
     pz_header header;       /* name, comment and mtime to store */
     pz_memory memory[2];    /* the input if there is no file */
@@ -93,6 +99,7 @@ typedef struct pz_source_s {
     pz_buffer *output;      /* if not NULL, gets what pz_inflate decompresses */
     pz_format format;       /* of the current member */
     int no_marker;          /* the buffer has been searched for markers, see pz_inflate.c */
+    int bgzf;               /* the last member was BGZF */
     struct pz_inflater_s *inflater; /* if not NULL, its threads read the file */
 } pz_source;
 
@@ -105,12 +112,16 @@ int pz_error(const char *format, ...);
 /* Write or read a little-endian number of up to 8 or 4 bytes */
 void pz_put_le(FILE *fout, uint64_t value, int bytes);
 uint32_t pz_get_le(const uint8_t *src, int bytes);
+/* Return whether data after the last member is not just padding with zeros */
+int pz_has_data(const uint8_t *data, size_t len);
 /* Return the end of the first marker, or NULL. With marker_size 4, also finds blocks that need earlier data. */
 const uint8_t *pz_find_marker(const uint8_t *data, size_t len, size_t marker_size);
 /* Returns 0, or -1 if out of memory */
 int pz_add_to_index(pz_index *index, uint64_t compressed, uint64_t original);
 /* Write a .gzidx file, as read by indexed_gzip and rapidgzip. The caller checks ferror. */
 void pz_write_index(FILE *fout, const pz_index *index);
+/* Write a .gzi file, as read by bgzip and samtools */
+void pz_write_gzi(FILE *fout, const pz_index *index);
 /* The checksum of data, or of two parts of which the second has the given length. That of no data is 1 for
  * zlib, and otherwise 0. */
 uint32_t pz_checksum(pz_format format, const uint8_t *data, size_t len);
@@ -141,6 +152,17 @@ int pz_fill(pz_source *src, size_t need);
  * NULL. With pass_through, data that is not compressed is copied. Returns as pz_deflate, or 1 after a
  * warning, or 2 if a zip or zlib file has more data, so that it must be kept. */
 int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz_totals *totals);
+/* Write decompressed data with the given checksum to fout and src->output, if they are not NULL. Returns 0,
+ * or -1 after an error. */
+int pz_write_output(const pz_source *src, pz_totals *totals, FILE *fout, const uint8_t *data, size_t len,
+                    uint32_t check);
+/* Decompress BGZF members with threads, up to the first that is not valid BGZF, and add to totals. Returns 0,
+ * or -1 after an error. */
+int pz_inflate_bgzf(pz_source *src, FILE *fout, int32_t threads, pz_totals *totals);
+/* Compress data to BGZF members, using a raw deflate stream. out needs PZ_BGZF_SIZE bytes for each. Returns
+ * their size. */
+size_t pz_deflate_bgzf(struct zng_stream_s *strm, const uint8_t *in, size_t len, uint8_t *out);
+void pz_write_bgzf_end(FILE *fout);
 /* Decompress a .Z file, whose header has been found but not checked. Returns as pz_deflate. */
 int pz_unlzw(pz_source *src, FILE *fout, pz_totals *totals);
 

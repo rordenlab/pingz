@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "pz.h"
 #include "pz_ring.h"
 
 int pz_ring_init(pz_ring *ring, uint64_t size) {
@@ -132,4 +133,64 @@ void pz_ring_release(pz_ring *ring) {
     ring->released++;
     pz_cond_signal(&ring->can_read);
     pz_mutex_unlock(&ring->mutex);
+}
+
+/* ===========================================================================
+ * Run a whole set of threads
+ */
+
+static pz_thread_ret PZ_THREAD_CALL write_thread(void *arg) {
+    const pz_tasks *tasks = arg;
+    pz_ring *ring = tasks->ring;
+    uint64_t number;
+
+    while (pz_ring_wait_done(ring, &number)) {
+        if (tasks->write(tasks->state, number) != 0) {
+            if (!pz_ring_is_finished(ring))
+                pz_exit_if_stdin(tasks->fin);
+            pz_ring_fail(ring);
+        }
+        pz_ring_release(ring);
+    }
+    return 0;
+}
+
+int pz_ring_run(pz_tasks *tasks, uint64_t size, int32_t max_workers) {
+    pz_ring *ring = tasks->ring;
+    int32_t num_workers = 0;
+    pz_thread write_id;
+    pz_thread *workers = malloc((size_t)max_workers * sizeof(*workers));
+
+    if (workers == NULL || pz_ring_init(ring, size) != 0) {
+        free(workers);
+        return pz_error("out of memory");
+    }
+    int have_writer = pz_thread_create(&write_id, write_thread, tasks) == 0;
+    if (!have_writer) {
+        pz_error("cannot create a thread");
+        pz_ring_fail(ring);
+    }
+    for (uint64_t number = 0; pz_ring_wait_free(ring, number + 1); number++) {
+        int more = tasks->read(tasks->state, number);
+        if (more < 0)
+            pz_ring_fail(ring);
+        if (more <= 0)
+            break;
+        pz_ring_publish(ring);
+        if (num_workers < max_workers && pz_thread_create(&workers[num_workers], tasks->work, tasks->state) == 0)
+            num_workers++;
+        if (num_workers == 0) {
+            pz_error("cannot create a thread");
+            pz_ring_fail(ring);
+        }
+    }
+    pz_ring_finish(ring);
+    while (num_workers > 0)
+        pz_thread_join(workers[--num_workers]);
+    if (have_writer)
+        pz_thread_join(write_id);
+    int failed = ring->failed;
+    pz_ring_destroy(ring);
+    free(workers);
+    return failed ? -1 : 0;
 }

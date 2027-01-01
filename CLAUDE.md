@@ -11,7 +11,7 @@ Parallel gzip in C11 on the native zlib-ng API (`zng_*`). See README.md for usag
 ## Layout
 
 - `pingz.c` options; `pz_file.c` files and metadata; `pz_format.c` gzip, zip and zlib headers, indexes, NIfTI layout
-- `pz_deflate.c`, `pz_inflate.c` compression and decompression; `pz_ring.c` job queue for both; `pz_lzw.c` `.Z` files
+- `pz_deflate.c`, `pz_inflate.c` compression and decompression; `pz_bgzf.c` BGZF; `pz_ring.c` threads and job queue; `pz_lzw.c` `.Z` files
 - `pz_library.c`, `pingz.h` library, built with `-DPINGZ_LIBRARY=STATIC` or `SHARED`; it must not print or exit
 - `pz_port.h` system-specific code
 

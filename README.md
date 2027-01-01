@@ -7,6 +7,7 @@
 - **Fast compression.** `pigz` splits a file into blocks and compresses them in parallel. `pingz` does the same, using the native API of [zlib-ng][zlib-ng].
 - **Parallel decompression.** In ordinary gzip files each block depends on the one before it, so most tools decompress with one thread. By default, `pingz` writes independent blocks that can be decompressed at the same time. This makes files about 0.2% larger; `--no-index` avoids that, but such files decompress more slowly.
 - **Random access.** `--index` writes a small index, so that [indexed_gzip][indexed_gzip] and [rapidgzip][rapidgzip] can read any part of a file without decompressing what precedes it.
+- **Genomics files.** `--bgzf` writes BGZF, the blocked gzip of [bgzip][htslib] and samtools. `pingz` also decompresses BGZF files in parallel; those with another suffix, such as `.bam`, need `-dc`.
 - **Brain images.** In [NIfTI][nifti] images over 1 MiB, blocks start at volumes or slices, so a reader with an index decompresses little more than the volume it needs.
 
 ## Compiling
@@ -22,7 +23,7 @@ cmake --install build
 
 To use your own copy of the zlib-ng source, add `-DZLIBNG_DIR=/path/to/zlib-ng` to the first command.
 
-`pingz` is developed on macOS. The code supports Linux and Windows, but has not been tested on them yet.
+`pingz` is developed on macOS, and also tested on Linux and Windows.
 
 ## Usage
 
@@ -33,6 +34,7 @@ pingz scan.nii                    # compress to scan.nii.gz
 pingz -d scan.nii.gz              # decompress to scan.nii
 pingz -k -9 -p 4 scan.nii         # keep the input, compress more, use 4 threads
 pingz -kf --index scan.nii        # overwrite, also write scan.nii.gzidx
+pingz --bgzf --index genome.fa    # BGZF, also write genome.fa.gz.gzi for bgzip and samtools
 pingz -K scan.nii                 # compress to scan.nii.zip, a zip file
 pingz -d old.tar.Z                # decompress a file from Unix compress
 tar cf - folder | pingz > folder.tar.gz
@@ -44,11 +46,12 @@ pingz -dc folder.tar.gz | tar xf -
 | Option | `pingz` |
 |--------|---------|
 | `-i` | Default; `--no-index` turns it off |
-| `-b` | Default is 1024 KiB, or 128 with `--no-index`. Blocks over 8192 KiB are decompressed by one thread. Setting it, `-R` or `--no-index` turns off the NIfTI layout |
+| `-b` | Default is 1024 KiB, or 128 with `--no-index`. Blocks over 8192 KiB are decompressed by one thread. Setting it, `-R`, `--no-index` or `--bgzf` turns off the NIfTI layout |
 | `-p` | Also applies to `-d`, which uses all processors by default |
-| `--index[=file]` | New: write an index. Only for gzip files |
+| `--index[=file]` | New: write an index. Only for gzip files and BGZF |
+| `--bgzf` | New: write BGZF, in blocks of 64 KiB, so files are about 4% larger. `--index` then writes a `.gzi` index. Stores no name or time, and cannot be combined with `-b`, `-C`, `-R`, `-K`, `-z` or `--no-index` |
 | `-Kc`, `-zc` | Only one file, as no program could read all of the output |
-| `-d` | Keeps a gzip file followed by `.Z` data or a damaged member, a zlib file followed by any data, and a zip entry followed by unexpected data. `pigz` ignores what follows and removes the file |
+| `-d` | Keeps a gzip file followed by `.Z` data or a damaged member, a BGZF file followed by anything else than gzip data or zeros, a zlib file followed by any data, and a zip entry followed by unexpected data. `pigz` ignores what follows and removes the file |
 | `-ltv` | Shows no zip comments, and one total for a file with several gzip members |
 | `-11` | Same as `-9`, as there is no zopfli. `-F`, `-I`, `-J` and `-O` have no effect |
 
@@ -88,28 +91,48 @@ if (pingz_read_file("any.gz", &data, &length, max_length, 0) == PINGZ_OK) {
 }
 ```
 
-`pingz_read_at` returns the number of bytes read, or a negative error. In files from `pingz` it only decompresses the blocks it needs. The first read beyond the header finds these blocks with the index from `--index`, or else by reading the compressed file once. Other gzip files are decompressed from the start, so later volumes take longer. Reading blocks does not verify the checksum of the file; `pingz_read_file` does.
+`pingz_read_at` returns the number of bytes read, or a negative error. In files from `pingz` and BGZF files it only decompresses the blocks it needs. The first read beyond the header finds these blocks with the index from `--index`, or else by reading the compressed file once. BGZF files need no index, as each block stores its size. Other gzip files are decompressed from the start, so later volumes take longer. Reading blocks does not verify the checksum of the file; `pingz_read_file` does.
 
-`pingz_write` compresses a header and an image from memory to a file. See [pingz.h](pingz.h).
+`pingz_write` compresses a header and an image from memory to a file. It cannot write BGZF. See [pingz.h](pingz.h).
 
 ## Comparison with other tools
 
 | Tool | Language | Parallel compression | Parallel decompression | Random access |
 |------|----------|----------------------|------------------------|---------------|
-| `pingz` | C | Yes | Files from `pingz`; those from `pigz` need 4 or more threads | With the library, or an index for other tools |
+| `pingz` | C | Yes | Files from `pingz`, and BGZF; those from `pigz` need 4 or more threads | With the library, or an index for other tools |
 | [pigz][pigz] | C | Yes | No | No |
-| [pgz][pgz] | Rust | Yes | No | No |
+| [pgz][pgz] | Rust | Yes | Cannot decompress | No |
 | [pgzip][pgzip] | Go library | Yes | No, but reads ahead | No |
-| [rapidgzip][rapidgzip] | C++, Python | No | Almost any gzip file | Yes |
+| [rapidgzip][rapidgzip] | C++, Python | Yes, as BGZF | Almost any gzip file | Yes |
 | [indexed_gzip][indexed_gzip] | Python library | No | No | Yes |
+| [bgzip][htslib] | C | Yes, as BGZF | BGZF | BGZF |
+| [libdeflate][libdeflate] | C | No | No | No |
 
-Choose `rapidgzip` to decompress files from plain `gzip`, for which `pingz` uses one thread. If you do not need gzip files, [zstd][zstd] is faster and compresses better.
+Choose `rapidgzip` to decompress files from plain `gzip`, for which `pingz` uses one thread. With one thread, `libdeflate` decompresses fastest and makes the smallest files at level 6, but it needs the whole file in memory. If you do not need gzip files, [zstd][zstd] is faster and compresses better.
 
 ### Speed
 
-Measured on an Apple M4 Pro with 14 threads. Times are the fastest of several runs, writing to `/dev/null`.
+These plots compare tools with 1 to 4 threads on an Apple M4 Pro, using the [Silesia corpus][silesia] (212 MB). `pigz` uses the zlib of macOS, and `bgzip` uses libdeflate. Tools without an option for threads have one point.
 
-Compressing the [Silesia corpus][silesia] (212 MB):
+![Compression speed by number of threads](bench/encode.png)
+
+Level 6 differs between tools, so compare the sizes too. `rapidgzip` and `pgzip` are slightly faster here but make larger files: with 4 threads, `pingz -4` makes files of the same size as `pgzip` at level 6, at 758 MB/s instead of 614.
+
+All tools decompress the same two files: one from `pingz -6`, with independent blocks that can be indexed, and one from `pingz --bgzf -6`. `pgz` is missing, as it cannot decompress.
+
+![Speed of decompressing an indexed gzip file by number of threads](bench/decode-indexed.png)
+
+Only `pingz` and `rapidgzip` decompress this file with several threads.
+
+![Speed of decompressing a BGZF file by number of threads](bench/decode-bgzip.png)
+
+BGZF also lets `bgzip` use several threads, and it is about as fast as `pingz`.
+
+To repeat this, put the programs in `bench/exe` and run `python3 bench/bench_threads.py`, which needs matplotlib and replaces these plots. Its table `TOOLS` has the file names it accepts, and their arguments. `pgzip` and `indexed_gzip` are libraries, so they need a small program.
+
+The tables below use all 14 threads. Times are the fastest of several runs, writing to `/dev/null`.
+
+Compressing the Silesia corpus:
 
 | Level | `pingz` | `pigz` 2.8 (Apple zlib) | `pigz` built with zlib-ng |
 |-------|---------|--------|---------------------------|
@@ -126,7 +149,14 @@ Decompressing five copies of it (1.06 GB):
 | `pingz` | 0.11 s | 1.12 s | 0.24 s |
 | `pigz` | 0.32 s | 1.14 s | 0.28 s |
 
-To repeat the compression tests, run `python3 bench/bench.py build/pingz`. It downloads the corpus and skips tools that are not installed. Add other builds of `pigz` with `--pigz "name=/path"`.
+BGZF, also from the Silesia corpus:
+
+| | `pingz` | `bgzip` (libdeflate) | `rapidgzip` |
+|--------------|---------|--------|-------------|
+| Compress at level 6 | 0.12 s, 71.8 MB | 0.15 s, 69.9 MB | 0.12 s, 71.8 MB |
+| Decompress a file from `pingz` | 0.02 s | 0.03 s | 0.04 s |
+
+To repeat the compression tests of ordinary gzip, run `python3 bench/bench.py build/pingz`. It downloads the corpus and skips tools that are not installed. Add other builds of `pigz` with `--pigz "name=/path"`.
 
 ## License
 
@@ -140,6 +170,8 @@ To repeat the compression tests, run `python3 bench/bench.py build/pingz`. It do
 - [indexed_gzip][indexed_gzip]: random access to gzip files in Python
 - [pgzip][pgzip]: parallel gzip for Go
 - [pgz][pgz]: parallel gzip in Rust
+- [htslib][htslib]: `bgzip` and the library for genomics files that defines BGZF
+- [libdeflate][libdeflate]: very fast gzip compression and decompression with one thread
 - [zstd][zstd]: a newer compression format
 - [dcm2niix][dcm2niix]: converts DICOM images to NIfTI
 - [NIfTI][nifti]: the brain image format
@@ -153,6 +185,8 @@ To repeat the compression tests, run `python3 bench/bench.py build/pingz`. It do
 [indexed_gzip]: https://github.com/pauldmccarthy/indexed_gzip
 [pgzip]: https://github.com/klauspost/pgzip
 [pgz]: https://github.com/vorner/pgz
+[htslib]: https://github.com/samtools/htslib
+[libdeflate]: https://github.com/ebiggers/libdeflate
 [zstd]: https://github.com/facebook/zstd
 [dcm2niix]: https://github.com/rordenlab/dcm2niix
 [nifti]: https://nifti.nimh.nih.gov/

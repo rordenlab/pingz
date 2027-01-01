@@ -15,6 +15,7 @@
 #define TRAILER_SIZE 8
 #define INDEX_HEADER_SIZE 35
 #define INDEX_POINT_SIZE 18
+#define BGZF_HEADER_SIZE 18
 
 /* A part of the file that is being decompressed */
 typedef struct pz_cursor_s {
@@ -34,6 +35,7 @@ struct pingz_file_s {
     uint32_t header_size;
     uint32_t first_block;
     uint32_t block_size;    /* 0 if the header does not describe blocks */
+    uint32_t gap;           /* between the data of two blocks: a trailer and header in BGZF, otherwise 0 */
     int32_t threads;
 
     pz_mutex mutex;         /* protects everything below, but the index no longer changes once searched */
@@ -237,6 +239,35 @@ static int scan_markers(pingz_file *file, uint32_t stored_len) {
     return PINGZ_OK;
 }
 
+/* Find the members of a BGZF file from their sizes. Fails if anything else is in the file. */
+static int scan_members(pingz_file *file) {
+    pz_index *index = &file->index;
+    uint8_t buf[BGZF_HEADER_SIZE];
+    uint64_t next = 0;
+    pz_header header;
+
+    index->original_size = 0;
+    while (next < file->size) {
+        if (file->size - next < BGZF_HEADER_SIZE + TRAILER_SIZE)
+            return PINGZ_DATA_ERROR;
+        if (read_file(file, buf, BGZF_HEADER_SIZE, next))
+            return PINGZ_IO_ERROR;
+        if (pz_read_header(buf, BGZF_HEADER_SIZE, &header) != 0 || header.size != BGZF_HEADER_SIZE ||
+            header.member_size < BGZF_HEADER_SIZE + TRAILER_SIZE || header.member_size > file->size - next)
+            return PINGZ_DATA_ERROR;
+        if (pz_add_to_index(index, next + BGZF_HEADER_SIZE, index->original_size))
+            return PINGZ_MEMORY_ERROR;
+        next += header.member_size;
+        if (read_file(file, buf, 4, next - 4))
+            return PINGZ_IO_ERROR;
+        uint32_t len = pz_get_le(buf, 4);
+        if (len > PZ_BGZF_SIZE)
+            return PINGZ_DATA_ERROR;
+        index->original_size += len;
+    }
+    return PINGZ_OK;
+}
+
 /* ===========================================================================
  * Read from independent blocks
  */
@@ -257,13 +288,14 @@ static int read_block(const pz_request *request, pz_cursor *cursor, size_t numbe
     const pz_index *index = &file->index;
     const uint64_t *offsets = &index->offsets[2 * number];
     int last = number + 1 == index->num_blocks;
+    int stream_end = last || file->gap;
     uint64_t block_end = last ? index->original_size : offsets[3];
     uint64_t start = request->start > offsets[1] ? request->start : offsets[1];
     uint64_t end = request->end < block_end ? request->end : block_end;
     uint64_t skip = start - offsets[1];
     int64_t got;
 
-    set_cursor(cursor, offsets[0], last ? file->size - TRAILER_SIZE : offsets[2]);
+    set_cursor(cursor, offsets[0], last ? file->size - TRAILER_SIZE : offsets[2] - file->gap);
     for (; skip > 0; skip -= (uint64_t)got) {
         got = inflate_some(file, cursor, cursor->skipped,
                            skip < PZ_WINDOW_SIZE ? (size_t)skip : PZ_WINDOW_SIZE);
@@ -275,7 +307,8 @@ static int read_block(const pz_request *request, pz_cursor *cursor, size_t numbe
         return PINGZ_DATA_ERROR;
     if (got >= 0 && end == block_end) { /* if the block does not end here, the index is wrong */
         got = inflate_some(file, cursor, cursor->skipped, 1);
-        if (got > 0 || (got == 0 && (cursor->stream_end != last || cursor->strm.avail_in || cursor->next != cursor->end)))
+        if (got > 0 || (got == 0 && (cursor->stream_end != stream_end || cursor->strm.avail_in ||
+                                     cursor->next != cursor->end)))
             return PINGZ_DATA_ERROR;
     }
     return got < 0 ? (int)got : PINGZ_OK;
@@ -304,7 +337,9 @@ static int find_blocks(pingz_file *file) {
     if (err)
         return err;
     uint32_t stored_len = pz_get_le(trailer + 4, 4);
-    if (!load_index(file, stored_len) || check_last_block(file) != PINGZ_OK) {
+    if (file->gap)
+        err = scan_members(file);
+    else if (!load_index(file, stored_len) || check_last_block(file) != PINGZ_OK) {
         file->index.num_blocks = 0;
         if (file->block_size)
             err = scan_markers(file, stored_len);
@@ -383,7 +418,7 @@ static int64_t read_blocks(pingz_file *file, uint8_t *out, size_t len, uint64_t 
  * Read any gzip file in order
  */
 
-/* After a member, start the next. Anything else that follows is ignored, as gzip does. */
+/* After a member, start the next. Anything else that follows is ignored, as gzip does, but not in BGZF. */
 static int next_member(pingz_file *file) {
     pz_cursor *cursor = file->cursor;
     zng_stream *strm = &cursor->strm;
@@ -392,7 +427,8 @@ static int next_member(pingz_file *file) {
     if (!err && strm->avail_in >= 2 && pz_get_le(strm->next_in, 2) == 0x8b1f) {
         zng_inflateReset(strm);
         cursor->stream_end = 0;
-    }
+    } else if (!err && file->gap && pz_has_data(strm->next_in, strm->avail_in))
+        err = PINGZ_DATA_ERROR;
     return err;
 }
 
@@ -525,6 +561,11 @@ int pingz_open(pingz_file **result, const char *path, int threads) {
     file->header_size = (uint32_t)header.size;
     file->first_block = header.first_block;
     file->block_size = header.first_block ? header.block_size : 0;
+    if (header.member_size) {
+        file->gap = TRAILER_SIZE + BGZF_HEADER_SIZE;
+        if (header.member_size > file->gap && header.member_size <= file->cursor->strm.avail_in) /* so that reading a header is fast */
+            file->first_block = pz_get_le(file->cursor->strm.next_in + header.member_size - 4, 4);
+    }
     *result = file;
     return PINGZ_OK;
 }
