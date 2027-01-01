@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.18...4.2)
-project(pingz VERSION 0.1.0 LANGUAGES C)
+# The last part is the release date. Set it by hand, so that the same source always has the same version.
+project(pingz VERSION 1.0.20270101 LANGUAGES C)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release)
@@ -89,6 +90,12 @@ endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_compile_definitions(_GNU_SOURCE) # for sched_getaffinity. Set here, so that it does not apply to zlib-ng.
+endif()
+
+if(EMSCRIPTEN)
+    enable_testing()
+    add_subdirectory(wasm)
+    return()
 endif()
 
 set(THREADS_PREFER_PTHREAD_FLAG ON)

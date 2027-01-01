@@ -35,3 +35,13 @@ jobs:
         run: cmake --build build --config Release --parallel 4
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
+  wasm:
+    name: WebAssembly
+    runs-on: ubuntu-latest
+    container: emscripten/emsdk:latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - run: emcmake cmake -S . -B build
+      - run: cmake --build build --parallel 4
+      - run: ctest --test-dir build --output-on-failure

@@ -168,9 +168,7 @@ static void set_option(pz_settings *settings, char letter) {
     case 'U': settings->deflate.strategy = Z_RLE; break;
     case 'v': pz_verbosity++; break;
     case 'V':
-        printf("pingz %s\n", PINGZ_VERSION);
-        if (pz_verbosity > 1)
-            printf("zlib-ng %s\n", zlibng_version());
+        printf("pingz %s (zlib-ng %s)\n", PINGZ_VERSION, zlibng_version());
         exit(0);
     case DEPENDENT: settings->deflate.independent = 0; break;
     case INDEX: settings->index = 1; break;

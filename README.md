@@ -99,6 +99,18 @@ if (pingz_read_file("any.gz", &data, &length, max_length, 0) == PINGZ_OK) {
 
 `pingz_write` compresses a header and an image from memory to a file. It cannot write BGZF. See [pingz.h](pingz.h).
 
+## WebAssembly
+
+Browsers decompress gzip with `DecompressionStream`, which can only start at the beginning of a file. With [Emscripten][emscripten], this builds a module of 47 KB (19 KB compressed) that can start between any two blocks:
+
+```bash
+emcmake cmake -B build-wasm
+cmake --build build-wasm
+ctest --test-dir build-wasm
+```
+
+`build-wasm/wasm/pingz.wasm` has no imports and uses no threads, so it works on any web server. It only decompresses. While reading any gzip file it can keep points to start from again, like those in the indexes of `--index` and `indexed_gzip`. With HTTP range requests, a page then downloads only the part it needs. [pz_wasm.c](wasm/pz_wasm.c) describes the functions, [test.mjs](wasm/test.mjs) shows their use, and `node wasm/embed.mjs build-wasm/wasm/pingz.wasm` prints the module as a TypeScript file.
+
 ## Comparison with other tools
 
 | Tool | Language | Parallel compression | Parallel decompression | Random access |
@@ -208,6 +220,7 @@ To repeat the compression tests of ordinary gzip, run `python3 bench/bench.py bu
 [libdeflate]: https://github.com/ebiggers/libdeflate
 [zstd]: https://github.com/facebook/zstd
 [dcm2niix]: https://github.com/rordenlab/dcm2niix
+[emscripten]: https://emscripten.org/
 [nifti]: https://nifti.nimh.nih.gov/
 [silesia]: https://mattmahoney.net/dc/silesia.html
 [rfc1952]: https://www.rfc-editor.org/rfc/rfc1952
