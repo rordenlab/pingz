@@ -59,7 +59,7 @@ foreach(name empty byte blocks)
 endforeach()
 
 # Output must not depend on the number of threads. With -R, blocks can only be cut short if they are over 32K.
-foreach(mode "" --no-index "-R;--no-index;-b;64")
+foreach(mode "" --dependent "-R;--dependent;-b;64")
     set(options -b 32 ${mode})
     run(ok blocks serial.gz ${PINGZ} ${options} -p 1)
     run(ok serial.gz blocks.out ${PINGZ} -d -p 8)
@@ -73,7 +73,7 @@ endforeach()
 # Blocks that refer to all parts of the block before them, which threads decompress without knowing it
 string(RANDOM LENGTH 600000 RANDOM_SEED 3 ALPHABET "abcd" letters)
 file(WRITE ${WORK}/letters "${letters}")
-run(ok letters letters.gz ${PINGZ} --no-index)
+run(ok letters letters.gz ${PINGZ} --dependent)
 run(ok letters.gz letters.out ${PINGZ} -d -p 8)
 same(letters letters.out)
 

@@ -16,7 +16,7 @@
 #define EXIT_USAGE 64
 /* Options without a short form */
 #define INDEX 1
-#define NO_INDEX 2
+#define DEPENDENT 2
 #define BGZF 3
 
 const char *pz_input_name;
@@ -27,9 +27,10 @@ static const struct {
     char letter;
 } long_options[] = {
     {"alias", 'A'}, {"ascii", 'a'}, {"best", '9'}, {"bgzf", BGZF}, {"blocksize", 'b'}, {"comment", 'C'},
-    {"decompress", 'd'}, {"fast", '1'}, {"first", 'F'}, {"force", 'f'}, {"help", 'h'}, {"huffman", 'H'},
+    {"decompress", 'd'}, {"dependent", DEPENDENT}, {"fast", '1'}, {"first", 'F'}, {"force", 'f'},
+    {"help", 'h'}, {"huffman", 'H'},
     {"independent", 'i'}, {"index", INDEX}, {"iterations", 'I'}, {"keep", 'k'}, {"license", 'L'}, {"list", 'l'},
-    {"maxsplits", 'J'}, {"name", 'N'}, {"no-index", NO_INDEX}, {"no-name", 'n'},
+    {"maxsplits", 'J'}, {"name", 'N'}, {"no-name", 'n'},
     {"no-time", 'm'}, {"oneblock", 'O'}, {"processes", 'p'}, {"quiet", 'q'}, {"recursive", 'r'}, {"rle", 'U'},
     {"rsyncable", 'R'}, {"silent", 'q'}, {"stdout", 'c'}, {"suffix", 'S'}, {"synchronous", 'Y'}, {"test", 't'},
     {"time", 'M'}, {"to-stdout", 'c'}, {"uncompress", 'd'}, {"verbose", 'v'}, {"version", 'V'}, {"zip", 'K'},
@@ -41,10 +42,9 @@ static void show_help(void) {
            "Compress files in place, adding the suffix .gz, or stdin to stdout. Most options are those of pigz.\n\n"
            "  -0 to -9, --fast, --best : compression level (default 6)\n"
            "  -A, --alias name     : name to store in a zip file for stdin or with -n (default -)\n"
-           "  -b, --blocksize n    : block size in KiB (default 1024, or 128 with --no-index).\n"
+           "  -b, --blocksize n    : block size in KiB (default 1024, or 128 with --dependent).\n"
            "                         By default, blocks in NIfTI images hold whole volumes or slices\n"
-           "      --bgzf           : write BGZF, the blocked gzip of bgzip and samtools.\n"
-           "                         --index then writes name.gz.gzi\n"
+           "      --bgzf           : write BGZF, the blocked gzip of bgzip and samtools\n"
            "  -c, --stdout         : write to standard output, keep files\n"
            "  -C, --comment text   : store a comment in a gzip or zip file\n"
            "  -d, --decompress     : decompress .gz, .zz and .Z files, or the first entry of a .zip file\n"
@@ -52,8 +52,8 @@ static void show_help(void) {
            "  -h, --help           : show this help\n"
            "  -H, --huffman        : only use Huffman coding\n"
            "  -i, --independent    : blocks that can be decompressed alone (default)\n"
-           "      --no-index       : slightly smaller output that takes longer to decompress in parallel\n"
-           "      --index[=file]   : also write an index for indexed_gzip and rapidgzip, by default to name.gzidx\n"
+           "      --dependent      : blocks that need the one before: slightly smaller, but slower to decompress\n"
+           "      --index[=file]   : also write an index, by default to name.gzidx, or name.gz.gzi with --bgzf\n"
            "  -k, --keep           : keep input files\n"
            "  -K, --zip            : write a zip file with one entry, with the suffix .zip\n"
            "  -l, --list           : list compressed files\n"
@@ -172,7 +172,7 @@ static void set_option(pz_settings *settings, char letter) {
         if (pz_verbosity > 1)
             printf("zlib-ng %s\n", zlibng_version());
         exit(0);
-    case NO_INDEX: settings->deflate.independent = 0; break;
+    case DEPENDENT: settings->deflate.independent = 0; break;
     case INDEX: settings->index = 1; break;
     case BGZF: settings->deflate.bgzf = 1; break;
     case 'Y': settings->sync = 1; break;
@@ -307,7 +307,7 @@ int main(int argc, char **argv) {
     if (deflate->bgzf && !settings.decompress && !settings.list) {
         if (deflate->block_size || deflate->rsyncable || !deflate->independent || deflate->header.comment != NULL ||
             deflate->header.format != PZ_GZIP)
-            usage_error("cannot be combined with -b, -C, -R, --no-index, --zip or --zlib", "--bgzf");
+            usage_error("cannot be combined with -b, -C, -R, --dependent, --zip or --zlib", "--bgzf");
         deflate->block_size = 16 * PZ_BGZF_BLOCK; /* as threads are slow with little work at once */
     }
     if (settings.index && !settings.decompress && !settings.list) {
@@ -315,7 +315,7 @@ int main(int argc, char **argv) {
         for (int i = 0; i < num_files; i++)
             to_stdout |= argv[i] == NULL;
         if (!deflate->independent)
-            usage_error("cannot be combined with --no-index", "--index");
+            usage_error("cannot be combined with --dependent", "--index");
         if (deflate->header.format != PZ_GZIP)
             usage_error("cannot be combined with --zip or --zlib", "--index");
         if (settings.index_name == NULL && to_stdout)

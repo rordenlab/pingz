@@ -85,7 +85,7 @@ def benchmark(args):
         print("%-10s %-20s %-22s %7.3f s %s" % (kind, tool, extra, row["seconds"], row.get("size", "")), flush=True)
 
     # Speed against size, all cores
-    parallel = {"pingz": [args.pingz], "pingz --no-index": [args.pingz, "--no-index"]}
+    parallel = {"pingz": [args.pingz], "pingz --dependent": [args.pingz, "--dependent"]}
     parallel.update({name: [path] for name, path in pigz.items()})
     for tool, command in parallel.items():
         for level in range(1, 10):
@@ -143,7 +143,7 @@ def matches(first, second):
 def report(results):
     """Levels are not equivalent between tools, so compare only at matching output size."""
     default = points(results, "pingz")
-    ours = default + points(results, "pingz --no-index")
+    ours = default + points(results, "pingz --dependent")
     for tool in sorted({row["tool"] for row in results["rows"] if row["tool"].startswith("pigz")}):
         unmatched = [row for row in points(results, tool) if not any(matches(our, row) for our in ours)]
         print("\n%s levels that no pingz setting matches in both size and speed: %s" %
@@ -171,9 +171,9 @@ def plot(results, prefix):
     import matplotlib.pyplot as plt
 
     megabytes = results["size"] / 1e6
-    # --no-index almost overlaps the default, so it is only in the printed results
+    # --dependent almost overlaps the default, so it is only in the printed results
     tools = list(dict.fromkeys(row["tool"] for row in results["rows"]
-                               if row["kind"] == "levels" and row["tool"] != "pingz --no-index"))
+                               if row["kind"] == "levels" and row["tool"] != "pingz --dependent"))
     colors = dict(zip([tool for tool in tools if tool not in CONTEXT], COLORS))
 
     def chart(kind, x_of, y_of, title, xlabel, ylabel, name):

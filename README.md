@@ -5,7 +5,7 @@
 ## Rationale
 
 - **Fast compression.** `pigz` splits a file into blocks and compresses them in parallel. `pingz` does the same, using the native API of [zlib-ng][zlib-ng].
-- **Parallel decompression.** In ordinary gzip files each block depends on the one before it, so most tools decompress with one thread. By default, `pingz` writes independent blocks that can be decompressed at the same time. This makes files about 0.2% larger; `--no-index` avoids that, but such files decompress more slowly.
+- **Parallel decompression.** In ordinary gzip files each block depends on the one before it, so most tools decompress with one thread. By default, `pingz` writes independent blocks that can be decompressed at the same time. This makes files about 0.2% larger; `--dependent` avoids that, but such files decompress more slowly.
 - **Random access.** `--index` writes a small index, so that [indexed_gzip][indexed_gzip] and [rapidgzip][rapidgzip] can read any part of a file without decompressing what precedes it.
 - **Genomics files.** `--bgzf` writes BGZF, the blocked gzip of [bgzip][htslib] and samtools. `pingz` also decompresses BGZF files in parallel; those with another suffix, such as `.bam`, need `-dc`.
 - **Brain images.** In [NIfTI][nifti] images over 1 MiB, blocks start at volumes or slices, so a reader with an index decompresses little more than the volume it needs.
@@ -45,11 +45,12 @@ pingz -dc folder.tar.gz | tar xf -
 
 | Option | `pingz` |
 |--------|---------|
-| `-i` | Default; `--no-index` turns it off |
-| `-b` | Default is 1024 KiB, or 128 with `--no-index`. Blocks over 8192 KiB are decompressed by one thread. Setting it, `-R`, `--no-index` or `--bgzf` turns off the NIfTI layout |
+| `-i`, `--independent` | Default, and accepted for compatibility with `pigz`. Each block can be decompressed alone |
+| `--dependent` | New: each block needs the one before it, as `pigz` writes by default. Files are about 0.2% smaller, but decompress more slowly |
+| `--bgzf` | New: write BGZF, in independent blocks of 64 KiB. Files are about 4% larger. Stores no name or time, and cannot be combined with `-b`, `-C`, `-R`, `-K`, `-z` or `--dependent` |
+| `--index[=file]` | New: also write an index to a separate file: `.gzidx` for `indexed_gzip` and `rapidgzip`, or with `--bgzf` a `.gzi` for `bgzip` and samtools. Cannot be combined with `--dependent`, `-K` or `-z` |
+| `-b` | Default is 1024 KiB, or 128 with `--dependent`. Blocks over 8192 KiB are decompressed by one thread. Setting it, `-R`, `--dependent` or `--bgzf` turns off the NIfTI layout |
 | `-p` | Also applies to `-d`, which uses all processors by default |
-| `--index[=file]` | New: write an index. Only for gzip files and BGZF |
-| `--bgzf` | New: write BGZF, in blocks of 64 KiB, so files are about 4% larger. `--index` then writes a `.gzi` index. Stores no name or time, and cannot be combined with `-b`, `-C`, `-R`, `-K`, `-z` or `--no-index` |
 | `-Kc`, `-zc` | Only one file, as no program could read all of the output |
 | `-d` | Keeps a gzip file followed by `.Z` data or a damaged member, a BGZF file followed by anything else than gzip data or zeros, a zlib file followed by any data, and a zip entry followed by unexpected data. `pigz` ignores what follows and removes the file |
 | `-ltv` | Shows no zip comments, and one total for a file with several gzip members |
