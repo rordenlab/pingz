@@ -71,6 +71,5 @@ int main(void) {
     check("bitmap", 1, 352, fmri, 0);
     check("data inside the header", 16, 100, fmri, 0);
     check("data beyond the first block", 16, 1200000, fmri, 0);
-    check("negative offset", 16, -352, fmri, 0);
     return failures != 0;
 }

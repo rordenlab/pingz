@@ -37,20 +37,22 @@ static const struct {
 
 static void show_help(void) {
     printf("Usage: pingz [options] [files ...]\n\n"
-           "Compress files in place, adding the suffix .gz, or stdin to stdout. The options are those of pigz.\n\n"
+           "Compress files in place, adding the suffix .gz, or stdin to stdout. Most options are those of pigz.\n\n"
            "  -0 to -9, --fast, --best : compression level (default 6)\n"
+           "  -A, --alias name     : name to store in a zip file for stdin or with -n (default -)\n"
            "  -b, --blocksize n    : block size in KiB (default 1024, or 128 with --no-index).\n"
            "                         By default, blocks in NIfTI images hold whole volumes or slices\n"
            "  -c, --stdout         : write to standard output, keep files\n"
-           "  -C, --comment text   : store a comment in the header\n"
-           "  -d, --decompress     : decompress\n"
+           "  -C, --comment text   : store a comment in a gzip or zip file\n"
+           "  -d, --decompress     : decompress .gz, .zz and .Z files, or the first entry of a .zip file\n"
            "  -f, --force          : overwrite, compress .gz files and links, write to a terminal\n"
            "  -h, --help           : show this help\n"
            "  -H, --huffman        : only use Huffman coding\n"
            "  -i, --independent    : blocks that can be decompressed alone (default)\n"
-           "      --no-index       : slightly smaller output that cannot be decompressed in parallel\n"
+           "      --no-index       : slightly smaller output that takes longer to decompress in parallel\n"
            "      --index[=file]   : also write an index for indexed_gzip and rapidgzip, by default to name.gzidx\n"
            "  -k, --keep           : keep input files\n"
+           "  -K, --zip            : write a zip file with one entry, with the suffix .zip\n"
            "  -l, --list           : list compressed files\n"
            "  -L, --license        : show the license\n"
            "  -m, --no-time        : do not store or restore the modification time\n"
@@ -67,8 +69,9 @@ static void show_help(void) {
            "  -v, --verbose        : show more\n"
            "  -V, --version        : show the version\n"
            "  -Y, --synchronous    : write output to permanent storage before removing the input\n"
+           "  -z, --zlib           : write a zlib file, with the suffix .zz\n"
            "  --                   : treat all further arguments as files\n\n"
-           "-11 is the same as -9. -A, -F, -I, -J and -O have no effect. -K and -z are not supported yet.\n");
+           "-11 is the same as -9. -F, -I, -J and -O have no effect.\n");
 }
 
 int pz_error(const char *format, ...) {
@@ -107,9 +110,15 @@ static void set_parameter(pz_settings *settings, char letter, const char *text) 
             1024 * (uint32_t)parse_number(text, PZ_MIN_BLOCK / 1024, PZ_MAX_BLOCK / 1024, "invalid block size");
     else if (letter == 'p')
         settings->deflate.threads = (int32_t)parse_number(text, 1, PZ_MAX_THREADS, "invalid number of threads");
-    else if (letter == 'C')
+    else if (letter == 'C') {
+        if (strlen(text) > UINT16_MAX) /* the limit of zip; pz_read_header also has one */
+            usage_error("too long", "--comment");
         settings->deflate.header.comment = text;
-    else if (letter == 'S') {
+    } else if (letter == 'A') {
+        if (*text == 0 || strlen(text) > UINT16_MAX)
+            usage_error("empty or too long", "--alias");
+        settings->alias = text;
+    } else if (letter == 'S') {
         if (*text == 0 || strpbrk(text, "/\\") != NULL)
             usage_error("invalid suffix", text);
         settings->suffix = text;
@@ -118,12 +127,13 @@ static void set_parameter(pz_settings *settings, char letter, const char *text) 
 
 /* Parse a level that starts at *arg and move *arg to its last digit */
 static int32_t parse_level(const char **arg) {
-    int32_t level = **arg - '0';
+    const char *start = *arg;
+    int32_t level = *start - '0';
 
     while ((*arg)[1] >= '0' && (*arg)[1] <= '9' && level < 100)
         level = level * 10 + *++*arg - '0';
     if (level == 10 || level > 11)
-        usage_error("only levels 0 to 9 and 11 are allowed", *arg);
+        usage_error("only levels 0 to 9 and 11 are allowed", start);
     return level;
 }
 
@@ -140,7 +150,7 @@ static void set_option(pz_settings *settings, char letter) {
     case 'H': settings->deflate.strategy = Z_HUFFMAN_ONLY; break;
     case 'i': settings->deflate.independent = 1; break;
     case 'k': settings->keep = 1; break;
-    case 'K': case 'z': usage_error("zip and zlib output are not supported", option); break;
+    case 'K': settings->deflate.header.format = PZ_ZIP; settings->suffix = ".zip"; break;
     case 'l': settings->list = 1; break;
     case 'L': printf("pingz %s\nCopyright (C) 2026 pingz contributors\nSubject to the terms of the zlib license.\n"
                      "No warranty is provided or implied.\n", PINGZ_VERSION); exit(0);
@@ -162,6 +172,7 @@ static void set_option(pz_settings *settings, char letter) {
     case NO_INDEX: settings->deflate.independent = 0; break;
     case INDEX: settings->index = 1; break;
     case 'Y': settings->sync = 1; break;
+    case 'z': settings->deflate.header.format = PZ_ZLIB; settings->suffix = ".zz"; break;
     default: usage_error("invalid option", option);
     }
 }
@@ -234,9 +245,9 @@ static void parse_environment(pz_settings *settings, const char *variable) {
 }
 
 static void stop(int signal_number) {
-    (void)signal_number;
     pz_remove_partial();
-    _exit(1);
+    signal(signal_number, SIG_DFL);
+    raise(signal_number);
 }
 
 int main(int argc, char **argv) {
@@ -257,6 +268,7 @@ int main(int argc, char **argv) {
     settings.deflate.independent = 1;
     settings.store = PZ_NAME | PZ_TIME;
     settings.suffix = ".gz";
+    settings.alias = "-";
     parse_environment(&settings, "GZIP");
     parse_environment(&settings, "PIGZ");
 
@@ -294,10 +306,20 @@ int main(int argc, char **argv) {
             to_stdout |= argv[i] == NULL;
         if (!deflate->independent)
             usage_error("cannot be combined with --no-index", "--index");
+        if (deflate->header.format != PZ_GZIP)
+            usage_error("cannot be combined with --zip or --zlib", "--index");
         if (settings.index_name == NULL && to_stdout)
             usage_error("output to stdout needs --index=file, not", "--index");
         if (settings.index_name != NULL && (num_files > 1 || settings.recurse))
             usage_error("cannot index several files in one", settings.index_name);
+    }
+    if (deflate->header.format != PZ_GZIP && !settings.decompress && !settings.list) {
+        if (settings.to_stdout && (num_files > 1 || settings.recurse)) /* only one could be read */
+            usage_error("several files cannot be written to stdout with", "--zip or --zlib");
+        if (deflate->header.format == PZ_ZLIB && deflate->header.comment != NULL) {
+            pz_error("warning: zlib files cannot store a comment");
+            status = 1;
+        }
     }
     if (deflate->block_size == 0) {
         deflate->block_size = (deflate->independent ? 1024 : 128) * 1024;
@@ -311,6 +333,10 @@ int main(int argc, char **argv) {
 
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
+#ifdef SIGPIPE
+    if (signal(SIGPIPE, stop) == SIG_IGN)
+        signal(SIGPIPE, SIG_IGN);
+#endif
 #ifdef SIGHUP
     if (signal(SIGHUP, stop) == SIG_IGN) /* started by nohup */
         signal(SIGHUP, SIG_IGN);
@@ -320,7 +346,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < num_files; i++)
         status |= pz_process(argv[i], &settings);
     if (num_files == 0)
-        status = pz_process(NULL, &settings);
+        status |= pz_process(NULL, &settings);
     if (fclose(stdout) != 0 && status == 0) {
         pz_error("write error");
         status = 1;

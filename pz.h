@@ -15,14 +15,34 @@
 #define PZ_MIN_BLOCK PZ_WINDOW_SIZE
 #define PZ_MAX_BLOCK (1024 * 1024 * 1024)
 #define PZ_MAX_THREADS 1024
+#define PZ_MARKER_SIZE 9        /* of the marker between independent blocks */
+
+#define PZ_ZIP_LOCAL 0x04034b50
+#define PZ_ZIP_CENTRAL 0x02014b50
+#define PZ_ZIP_DESCRIPTOR 0x08074b50
+
+typedef struct pz_totals_s {
+    uint64_t in;            /* compressed data, without headers and trailers */
+    uint64_t out;
+    uint32_t check;         /* CRC-32, or Adler-32 for zlib */
+} pz_totals;
+
+typedef enum { PZ_GZIP, PZ_ZIP, PZ_ZLIB, PZ_LZW } pz_format;
 
 typedef struct pz_header_s {
-    const char *name;       /* NULL if absent */
+    const char *name;       /* NULL if absent. Not terminated after reading a zip header. */
+    size_t name_len;        /* only set by reading */
     const char *comment;    /* NULL if absent */
-    uint32_t mtime;         /* 0 if unknown */
-    uint32_t first_block;   /* uncompressed block lengths, 0 if not described. Only block_size is read. */
-    uint32_t block_size;
     size_t size;            /* bytes used by the header itself */
+    uint32_t mtime;         /* 0 if unknown */
+    uint32_t first_block;   /* uncompressed block lengths, 0 if not described */
+    uint32_t block_size;
+    pz_format format;
+    int method;             /* only set by reading: 8 is deflate, 256 is encrypted or above 255 */
+    /* Only set by reading a zip header */
+    int zip64;              /* lengths after the data have 8 bytes */
+    int has_descriptor;     /* the check value and lengths follow the data, and are not in the header */
+    pz_totals stored;       /* the lengths are modulo 2^32 */
 } pz_header;
 
 /* Where each block starts. The offsets are pairs: in the compressed file, and in the original data. */
@@ -35,6 +55,11 @@ typedef struct pz_index_s {
     uint64_t original_size;
 } pz_index;
 
+typedef struct pz_memory_s {
+    const uint8_t *data;
+    size_t len;
+} pz_memory;
+
 typedef struct pz_options_s {
     int32_t level;
     int32_t strategy;
@@ -44,8 +69,19 @@ typedef struct pz_options_s {
     int fit_images;         /* adjust the block size to volumes or slices if the input is NIfTI */
     int rsyncable;          /* the input's content decides where blocks end */
     pz_header header;       /* name, comment and mtime to store */
+    pz_memory memory[2];    /* the input if there is no file */
     pz_index *index;        /* filled in if not NULL. The caller frees the offsets. */
 } pz_options;
+
+/* Output in memory, enlarged as needed */
+typedef struct pz_buffer_s {
+    uint8_t *data;
+    size_t len;
+    size_t size;            /* bytes allocated */
+    size_t max_size;
+    int too_small;          /* there was more output than max_size */
+    int no_memory;
+} pz_buffer;
 
 /* A file being decompressed, with the part that has been read but not used */
 typedef struct pz_source_s {
@@ -54,15 +90,11 @@ typedef struct pz_source_s {
     uint8_t *next;
     size_t avail;
     uint64_t total;         /* bytes read from file */
+    pz_buffer *output;      /* if not NULL, gets what pz_inflate decompresses */
+    pz_format format;       /* of the current member */
     int no_marker;          /* the buffer has been searched for markers, see pz_inflate.c */
     struct pz_inflater_s *inflater; /* if not NULL, its threads read the file */
 } pz_source;
-
-typedef struct pz_totals_s {
-    uint64_t in;            /* deflate data, without headers and trailers */
-    uint64_t out;
-    uint32_t crc;
-} pz_totals;
 
 extern const char *pz_input_name;   /* shown in messages, may be NULL */
 extern int pz_verbosity;            /* 0 for -q, 1 by default, 2 for -v */
@@ -73,29 +105,44 @@ int pz_error(const char *format, ...);
 /* Write or read a little-endian number of up to 8 or 4 bytes */
 void pz_put_le(FILE *fout, uint64_t value, int bytes);
 uint32_t pz_get_le(const uint8_t *src, int bytes);
+/* Return the end of the first marker, or NULL. With marker_size 4, also finds blocks that need earlier data. */
+const uint8_t *pz_find_marker(const uint8_t *data, size_t len, size_t marker_size);
+/* Returns 0, or -1 if out of memory */
+int pz_add_to_index(pz_index *index, uint64_t compressed, uint64_t original);
 /* Write a .gzidx file, as read by indexed_gzip and rapidgzip. The caller checks ferror. */
 void pz_write_index(FILE *fout, const pz_index *index);
-/* Write a gzip header and return its length. The block lengths are only stored if they are not 0. The
- * caller checks ferror. */
+/* The checksum of data, or of two parts of which the second has the given length. That of no data is 1 for
+ * zlib, and otherwise 0. */
+uint32_t pz_checksum(pz_format format, const uint8_t *data, size_t len);
+uint32_t pz_checksum_combine(pz_format format, uint32_t first, uint32_t second, uint64_t second_len);
+/* Read the checksum stored after the data */
+uint32_t pz_get_check(pz_format format, const uint8_t *src);
+/* Write a gzip, zip or zlib header and return its length. A zip header needs a name. The block lengths are only
+ * stored in gzip, if they are not 0. The caller checks ferror. */
 size_t pz_write_header(FILE *fout, const pz_header *header, int32_t level);
-/* Parse a gzip header. Strings point into buf. Returns 0, or -1 if it is damaged or longer than len. */
+/* Write what follows the compressed data */
+void pz_write_trailer(FILE *fout, const pz_header *header, size_t header_size, const pz_totals *totals);
+/* Parse the header of any format. Strings point into buf. Returns 0, or -1 if it is damaged or longer than len. */
 int pz_read_header(const uint8_t *buf, size_t len, pz_header *header);
 
-/* If data is the start of a NIfTI file, set first_block to the size of its header, change block_size to
+/* If data is the start of a NIfTI file, set first_block to the size of its header, and block_size to
  * the size of a whole number of volumes or slices. */
 #define PZ_NIFTI_SIZE 540
 void pz_fit_nifti(const uint8_t *data, size_t len, uint32_t *first_block, uint32_t *block_size);
 
-/* Compress fin to fout as one gzip member. Returns 0, or -1 after reporting an error.
+/* Compress fin, or opts->memory if that is NULL, to fout as one gzip member, zip file or zlib stream. Returns 0, or -1 after reporting an error.
  * The caller flushes and closes fout. */
 int pz_deflate(FILE *fin, FILE *fout, const pz_options *opts);
 
 /* Read until at least need bytes are available, or the file ends. need is at most PZ_BUF_SIZE / 2.
  * Returns 0, or -1 after an error. */
 int pz_fill(pz_source *src, size_t need);
-/* Decompress all gzip members to fout, or only check them if fout is NULL. With pass_through, data that
- * is not compressed is copied. Returns as pz_deflate, or 1 after a warning. */
+/* Decompress all gzip members, or the first zip entry or zlib stream, to fout, or only check them if fout is
+ * NULL. With pass_through, data that is not compressed is copied. Returns as pz_deflate, or 1 after a
+ * warning, or 2 if a zip or zlib file has more data, so that it must be kept. */
 int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz_totals *totals);
+/* Decompress a .Z file, whose header has been found but not checked. Returns as pz_deflate. */
+int pz_unlzw(pz_source *src, FILE *fout, pz_totals *totals);
 
 typedef struct pz_settings_s {
     pz_options deflate;
@@ -112,12 +159,13 @@ typedef struct pz_settings_s {
     int store;              /* PZ_NAME and PZ_TIME to save in the header when compressing */
     int restore;            /* PZ_NAME and PZ_TIME to use from the header when decompressing */
     const char *suffix;
+    const char *alias;      /* name in a zip file if there is no other */
 } pz_settings;
 
 #define PZ_NAME 1
 #define PZ_TIME 2
 
-/* Process a file or directory, or stdin if path is NULL. Returns 0, or 1 if anything was reported. */
+/* Process a file or directory, or stdin if path is NULL. Returns 0, or 1 after an error or warning. */
 int pz_process(const char *path, const pz_settings *settings);
 /* Remove an unfinished output file. Safe to call from a signal handler. */
 void pz_remove_partial(void);

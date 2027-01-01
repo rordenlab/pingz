@@ -1,0 +1,162 @@
+<img src="logo.svg" alt="pingz" width="184">
+
+`pingz` (pigz + zlib-ng) compresses and decompresses gzip files, zip files with one entry, and zlib files, using all processor cores. It also decompresses `.Z` files. It accepts all options of [pigz][pigz], and any gzip tool can read its `.gz` files.
+
+## Rationale
+
+- **Fast compression.** `pigz` splits a file into blocks and compresses them in parallel. `pingz` does the same, using the native API of [zlib-ng][zlib-ng].
+- **Parallel decompression.** In ordinary gzip files each block depends on the one before it, so most tools decompress with one thread. By default, `pingz` writes independent blocks that can be decompressed at the same time. This makes files about 0.2% larger; `--no-index` avoids that, but such files decompress more slowly.
+- **Random access.** `--index` writes a small index, so that [indexed_gzip][indexed_gzip] and [rapidgzip][rapidgzip] can read any part of a file without decompressing what precedes it.
+- **Brain images.** In [NIfTI][nifti] images over 1 MiB, blocks start at volumes or slices, so a reader with an index decompresses little more than the volume it needs.
+
+## Compiling
+
+You need CMake 3.20 or later and a C11 compiler. CMake uses an installed zlib-ng 2.4 or later, or else downloads 2.4.0-rc2 with Git.
+
+```bash
+cmake -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release
+cmake --install build
+```
+
+To use your own copy of the zlib-ng source, add `-DZLIBNG_DIR=/path/to/zlib-ng` to the first command.
+
+`pingz` is developed on macOS. The code supports Linux and Windows, but has not been tested on them yet.
+
+## Usage
+
+Like `gzip` and `pigz`, `pingz` replaces each input file unless you use `-k` or `-c`.
+
+```bash
+pingz scan.nii                    # compress to scan.nii.gz
+pingz -d scan.nii.gz              # decompress to scan.nii
+pingz -k -9 -p 4 scan.nii         # keep the input, compress more, use 4 threads
+pingz -kf --index scan.nii        # overwrite, also write scan.nii.gzidx
+pingz -K scan.nii                 # compress to scan.nii.zip, a zip file
+pingz -d old.tar.Z                # decompress a file from Unix compress
+tar cf - folder | pingz > folder.tar.gz
+pingz -dc folder.tar.gz | tar xf -
+```
+
+`pingz --help` lists all options. These differ from `pigz`:
+
+| Option | `pingz` |
+|--------|---------|
+| `-i` | Default; `--no-index` turns it off |
+| `-b` | Default is 1024 KiB, or 128 with `--no-index`. Blocks over 8192 KiB are decompressed by one thread. Setting it, `-R` or `--no-index` turns off the NIfTI layout |
+| `-p` | Also applies to `-d`, which uses all processors by default |
+| `--index[=file]` | New: write an index. Only for gzip files |
+| `-Kc`, `-zc` | Only one file, as no program could read all of the output |
+| `-d` | Keeps a gzip file followed by `.Z` data or a damaged member, a zlib file followed by any data, and a zip entry followed by unexpected data. `pigz` ignores what follows and removes the file |
+| `-ltv` | Shows no zip comments, and one total for a file with several gzip members |
+| `-11` | Same as `-9`, as there is no zopfli. `-F`, `-I`, `-J` and `-O` have no effect |
+
+To use an index in Python:
+
+```python
+import indexed_gzip
+image = indexed_gzip.IndexedGzipFile("scan.nii.gz", index_file="scan.nii.gzidx")
+```
+
+[dcm2niix][dcm2niix] looks for a program named `pigz`, so a link with that name, placed first in `PATH`, makes it use `pingz`. Use its option `-z o` for blocks that hold whole volumes or slices, as `-z y` sets its own block size.
+
+## Library
+
+`cmake -B build -DPINGZ_LIBRARY=STATIC` (or `SHARED`) also builds `libpingz`, for C and C++. With CMake, use `add_subdirectory` and link with the target `libpingz`. Otherwise, a static `libpingz` must be linked with zlib-ng too (`-lpingz -lz-ng`); if CMake downloaded that, it is in `build/_deps/zlib-ng-build`. This reads five volumes from the middle of a 4D image:
+
+```c
+#include <pingz.h>
+
+pingz_file *file;
+if (pingz_open(&file, "fmri.nii.gz", 0) == PINGZ_OK) {  /* 0: use all processors */
+    pingz_read_at(file, &header, sizeof(header), 0);    /* then find volume_size */
+    pingz_read_at(file, volumes, 5 * volume_size, (uint64_t)header.vox_offset + 50 * volume_size);
+    pingz_close(file);
+}
+```
+
+`pingz_read_file` decompresses any gzip file to memory in one call, without knowing its length, and verifies the checksum:
+
+```c
+void *data;
+size_t length;
+size_t max_length = (size_t)4 << 30;  /* fail with PINGZ_SIZE_ERROR above 4 GiB; 0: no limit */
+if (pingz_read_file("any.gz", &data, &length, max_length, 0) == PINGZ_OK) {
+    /* use data */
+    pingz_free(data);
+}
+```
+
+`pingz_read_at` returns the number of bytes read, or a negative error. In files from `pingz` it only decompresses the blocks it needs. The first read beyond the header finds these blocks with the index from `--index`, or else by reading the compressed file once. Other gzip files are decompressed from the start, so later volumes take longer. Reading blocks does not verify the checksum of the file; `pingz_read_file` does.
+
+`pingz_write` compresses a header and an image from memory to a file. See [pingz.h](pingz.h).
+
+## Comparison with other tools
+
+| Tool | Language | Parallel compression | Parallel decompression | Random access |
+|------|----------|----------------------|------------------------|---------------|
+| `pingz` | C | Yes | Files from `pingz`; those from `pigz` need 4 or more threads | With the library, or an index for other tools |
+| [pigz][pigz] | C | Yes | No | No |
+| [pgz][pgz] | Rust | Yes | No | No |
+| [pgzip][pgzip] | Go library | Yes | No, but reads ahead | No |
+| [rapidgzip][rapidgzip] | C++, Python | No | Almost any gzip file | Yes |
+| [indexed_gzip][indexed_gzip] | Python library | No | No | Yes |
+
+Choose `rapidgzip` to decompress files from plain `gzip`, for which `pingz` uses one thread. If you do not need gzip files, [zstd][zstd] is faster and compresses better.
+
+### Speed
+
+Measured on an Apple M4 Pro with 14 threads. Times are the fastest of several runs, writing to `/dev/null`.
+
+Compressing the [Silesia corpus][silesia] (212 MB):
+
+| Level | `pingz` | `pigz` 2.8 (Apple zlib) | `pigz` built with zlib-ng |
+|-------|---------|--------|---------------------------|
+| `-1` | 0.06 s, 79.5 MB | 0.14 s, 77.2 MB | 0.06 s, 79.2 MB |
+| `-6` | 0.14 s, 69.1 MB | 0.39 s, 68.2 MB | 0.15 s, 68.9 MB |
+| `-9` | 0.31 s, 67.8 MB | 1.16 s, 67.7 MB | 0.33 s, 67.6 MB |
+
+The faster compression comes from zlib-ng. Its `-1` is faster than that of zlib, but compresses less.
+
+Decompressing five copies of it (1.06 GB):
+
+| File made by | `pingz` | `pigz` | `rapidgzip` |
+|--------------|---------|--------|-------------|
+| `pingz` | 0.11 s | 1.12 s | 0.24 s |
+| `pigz` | 0.32 s | 1.14 s | 0.28 s |
+
+To repeat the compression tests, run `python3 bench/bench.py build/pingz`. It downloads the corpus and skips tools that are not installed. Add other builds of `pigz` with `--pigz "name=/path"`.
+
+## License
+
+[zlib license](LICENSE.md), as used by zlib-ng.
+
+## Links
+
+- [pigz][pigz]: the parallel gzip whose options `pingz` follows
+- [zlib-ng][zlib-ng]: the compression library
+- [rapidgzip][rapidgzip]: parallel decompression and random access for almost any gzip file
+- [indexed_gzip][indexed_gzip]: random access to gzip files in Python
+- [pgzip][pgzip]: parallel gzip for Go
+- [pgz][pgz]: parallel gzip in Rust
+- [zstd][zstd]: a newer compression format
+- [dcm2niix][dcm2niix]: converts DICOM images to NIfTI
+- [NIfTI][nifti]: the brain image format
+- [Silesia corpus][silesia]: the benchmark data
+- [RFC 1952][rfc1952]: the gzip format
+- Kerbiriou and Chikhi (2019), [Parallel decompression of gzip-compressed files and random access to DNA sequences][kerbiriou] ([free preprint][kerbiriou-arxiv]): decompressing blocks before the data they refer to is known
+
+[pigz]: https://github.com/madler/pigz
+[zlib-ng]: https://github.com/zlib-ng/zlib-ng
+[rapidgzip]: https://github.com/mxmlnkn/rapidgzip
+[indexed_gzip]: https://github.com/pauldmccarthy/indexed_gzip
+[pgzip]: https://github.com/klauspost/pgzip
+[pgz]: https://github.com/vorner/pgz
+[zstd]: https://github.com/facebook/zstd
+[dcm2niix]: https://github.com/rordenlab/dcm2niix
+[nifti]: https://nifti.nimh.nih.gov/
+[silesia]: https://mattmahoney.net/dc/silesia.html
+[rfc1952]: https://www.rfc-editor.org/rfc/rfc1952
+[kerbiriou]: https://ieeexplore.ieee.org/document/8778385
+[kerbiriou-arxiv]: https://arxiv.org/abs/1905.07224

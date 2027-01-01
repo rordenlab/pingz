@@ -1,0 +1,583 @@
+/* pz_library.c -- the functions of pingz.h
+ * Copyright (C) 2026 pingz contributors
+ * For conditions of distribution and use, see copyright notice in LICENSE.md
+ */
+
+#include <stdlib.h>
+#include <string.h>
+
+#include <zlib-ng.h>
+
+#include "pingz.h"
+#include "pz.h"
+#include "pz_port.h"
+
+#define TRAILER_SIZE 8
+#define INDEX_HEADER_SIZE 35
+#define INDEX_POINT_SIZE 18
+
+/* A part of the file that is being decompressed */
+typedef struct pz_cursor_s {
+    zng_stream strm;
+    uint64_t next;          /* where to continue reading the file, and where to stop */
+    uint64_t end;
+    int stream_end;
+    uint8_t buf[PZ_BUF_SIZE];
+    uint8_t skipped[PZ_WINDOW_SIZE];
+} pz_cursor;
+
+struct pingz_file_s {
+    pz_mutex file_mutex;
+    FILE *file;
+    char *index_path;
+    uint64_t size;
+    uint32_t header_size;
+    uint32_t first_block;
+    uint32_t block_size;    /* 0 if the header does not describe blocks */
+    int32_t threads;
+
+    pz_mutex mutex;         /* protects everything below, but the index no longer changes once searched */
+    pz_index index;         /* has no blocks if they could not be found */
+    pz_cursor *cursor;      /* to decompress in order */
+    uint64_t position;      /* in the original data. At 0, starts again. */
+    int searched;           /* whether the blocks have been looked for */
+};
+
+/* The parts of pingz.c and pz_file.c that the other files use. A library should not print or exit. */
+int pz_verbosity = 0;
+
+int pz_error(const char *format, ...) {
+    (void)format;
+    return -1;
+}
+
+void pz_exit_if_stdin(FILE *fin) {
+    (void)fin;
+}
+
+static int32_t count_threads(int threads) {
+    int32_t count = threads > 0 ? threads : pz_num_processors();
+    return count < 1 ? 1 : count > PZ_MAX_THREADS ? PZ_MAX_THREADS : count;
+}
+
+/* ===========================================================================
+ * Decompress from a cursor
+ */
+
+static int read_file(pingz_file *file, uint8_t *buf, size_t len, uint64_t offset) {
+    pz_mutex_lock(&file->file_mutex);
+    int ok = fseeko(file->file, (int64_t)offset, SEEK_SET) == 0 && fread(buf, 1, len, file->file) == len;
+    pz_mutex_unlock(&file->file_mutex);
+    return ok ? PINGZ_OK : PINGZ_IO_ERROR;
+}
+
+/* Add to the available input, keeping what is left of it */
+static int fill(pingz_file *file, pz_cursor *cursor) {
+    zng_stream *strm = &cursor->strm;
+    uint64_t left = cursor->end - cursor->next;
+    size_t len = sizeof(cursor->buf) - strm->avail_in;
+
+    if (len > left)
+        len = (size_t)left;
+    if (strm->avail_in)
+        memmove(cursor->buf, strm->next_in, strm->avail_in);
+    strm->next_in = cursor->buf;
+    int err = len ? read_file(file, cursor->buf + strm->avail_in, len, cursor->next) : PINGZ_OK;
+    if (err)
+        return err;
+    strm->avail_in += (uint32_t)len;
+    cursor->next += len;
+    return PINGZ_OK;
+}
+
+static pz_cursor *new_cursor(int window_bits) {
+    pz_cursor *cursor = malloc(sizeof(*cursor));
+
+    if (cursor == NULL)
+        return NULL;
+    memset(&cursor->strm, 0, sizeof(cursor->strm));
+    if (zng_inflateInit2(&cursor->strm, window_bits) == Z_OK)
+        return cursor;
+    free(cursor);
+    return NULL;
+}
+
+/* Start a new stream at this part of the file */
+static void set_cursor(pz_cursor *cursor, uint64_t start, uint64_t end) {
+    zng_inflateReset(&cursor->strm);
+    cursor->strm.avail_in = 0;
+    cursor->stream_end = 0;
+    cursor->next = start;
+    cursor->end = end;
+}
+
+static void free_cursor(pz_cursor *cursor) {
+    if (cursor != NULL)
+        zng_inflateEnd(&cursor->strm);
+    free(cursor);
+}
+
+/* Returns the number of bytes decompressed, which is only less than len at the end of the input or of the
+ * deflate stream, or an error */
+static int64_t inflate_some(pingz_file *file, pz_cursor *cursor, uint8_t *out, size_t len) {
+    zng_stream *strm = &cursor->strm;
+    size_t done = 0;
+
+    while (done < len && !cursor->stream_end) {
+        if (strm->avail_in == 0) {
+            int err = fill(file, cursor);
+            if (err)
+                return err;
+        }
+        uint32_t size = len - done < 1u << 30 ? (uint32_t)(len - done) : 1u << 30;
+        strm->next_out = out + done;
+        strm->avail_out = size;
+        int32_t err = zng_inflate(strm, Z_NO_FLUSH);
+        if (err != Z_OK && err != Z_STREAM_END && err != Z_BUF_ERROR)
+            return err == Z_MEM_ERROR ? PINGZ_MEMORY_ERROR : PINGZ_DATA_ERROR;
+        cursor->stream_end = err == Z_STREAM_END;
+        done += size - strm->avail_out;
+        if (strm->avail_out == size && strm->avail_in == 0 && cursor->next == cursor->end)
+            break;
+    }
+    return (int64_t)done;
+}
+
+/* ===========================================================================
+ * Find the blocks
+ */
+
+static uint64_t get_le64(const uint8_t *src) {
+    return pz_get_le(src, 4) | (uint64_t)pz_get_le(src + 4, 4) << 32;
+}
+
+/* Use the index written by pingz --index. Any other is ignored, as is one that does not fit the file. */
+static int load_index(pingz_file *file, uint32_t stored_len) {
+    pz_index *index = &file->index;
+    uint8_t buf[INDEX_HEADER_SIZE + 1];
+    FILE *in = fopen(file->index_path, "rb");
+
+    if (in == NULL)
+        return 0;
+    int ok = fread(buf, 1, INDEX_HEADER_SIZE, in) == INDEX_HEADER_SIZE && memcmp(buf, "GZIDX\1\0", 7) == 0 &&
+             get_le64(buf + 7) == file->size && (uint32_t)get_le64(buf + 15) == stored_len;
+    index->original_size = ok ? get_le64(buf + 15) : 0;
+    uint32_t num_blocks = ok ? pz_get_le(buf + 31, 4) : 0;
+    uint64_t compressed = 0;
+    uint64_t original = 0;
+    for (uint32_t i = 0; ok && i < num_blocks; i++) {
+        ok = fread(buf, 1, INDEX_POINT_SIZE, in) == INDEX_POINT_SIZE && buf[16] == 0 && buf[17] == 0 &&
+             (i == 0 ? get_le64(buf) == file->header_size && get_le64(buf + 8) == 0
+                     : get_le64(buf) > compressed && get_le64(buf + 8) > original);
+        compressed = get_le64(buf);
+        original = get_le64(buf + 8);
+        ok = ok && compressed < file->size - TRAILER_SIZE && original < index->original_size &&
+             pz_add_to_index(index, compressed, original) == 0;
+    }
+    fclose(in);
+    return ok && num_blocks > 0;
+}
+
+/* Return whether a member may end in this part of a block, and another start. The length that is stored
+ * before the next header must fit the block. */
+static int has_next_member(const uint8_t *data, size_t len, uint32_t block_start, uint32_t block_size) {
+    const uint8_t *end = data + len;
+    const uint8_t *next = data + 4;
+
+    while (end - next >= 3 && (next = memchr(next, 0x1f, (size_t)(end - next) - 2)) != NULL) {
+        if (next[1] == 0x8b && next[2] == 8 && pz_get_le(next - 4, 4) - block_start - 1 < block_size)
+            return 1;
+        next++;
+    }
+    return 0;
+}
+
+/* Data can contain markers too. The length stored at the end of the file shows whether there are more
+ * markers than blocks, unless the difference is a multiple of 4 GiB. Finds no blocks if there are several
+ * members. */
+static int scan_markers(pingz_file *file, uint32_t stored_len) {
+    pz_index *index = &file->index;
+    pz_cursor *cursor = file->cursor;
+    zng_stream *strm = &cursor->strm;
+    uint64_t original = file->first_block;
+
+    file->position = 0;
+    set_cursor(cursor, file->header_size, file->size - TRAILER_SIZE);
+    if (pz_add_to_index(index, file->header_size, 0))
+        return PINGZ_MEMORY_ERROR;
+    while (cursor->next < cursor->end) {
+        int err = fill(file, cursor);
+        if (err)
+            return err;
+        const uint8_t *end = strm->next_in + strm->avail_in;
+        for (;;) {
+            const uint8_t *next = pz_find_marker(strm->next_in, (size_t)(end - strm->next_in), PZ_MARKER_SIZE);
+            size_t len = (size_t)((next != NULL ? next : end) - strm->next_in);
+            uint64_t start = index->offsets[2 * index->num_blocks - 1];
+            if (has_next_member(strm->next_in, len, (uint32_t)start, file->block_size)) {
+                index->num_blocks = 0;
+                return PINGZ_OK;
+            }
+            if (next == NULL)
+                break;
+            strm->next_in = next;
+            if (pz_add_to_index(index, cursor->next - (uint64_t)(end - next), original))
+                return PINGZ_MEMORY_ERROR;
+            original += file->block_size;
+        }
+        if (end - strm->next_in >= PZ_MARKER_SIZE) /* keep what may be the start of a marker */
+            strm->next_in = end - (PZ_MARKER_SIZE - 1);
+        strm->avail_in = (uint32_t)(end - strm->next_in);
+    }
+    original -= file->block_size; /* the start of the last block */
+    uint32_t last_len = stored_len - (uint32_t)original;
+    if (index->num_blocks < 2 || last_len == 0 || last_len > file->block_size)
+        index->num_blocks = 0;
+    index->original_size = original + last_len;
+    return PINGZ_OK;
+}
+
+/* ===========================================================================
+ * Read from independent blocks
+ */
+
+typedef struct pz_request_s {
+    pingz_file *file;
+    uint8_t *out;
+    uint64_t start;         /* in the original data */
+    uint64_t end;
+    pz_mutex mutex;         /* protects everything below */
+    size_t next_block;
+    int err;
+} pz_request;
+
+/* Decompress the part of a block that was requested */
+static int read_block(const pz_request *request, pz_cursor *cursor, size_t number) {
+    pingz_file *file = request->file;
+    const pz_index *index = &file->index;
+    const uint64_t *offsets = &index->offsets[2 * number];
+    int last = number + 1 == index->num_blocks;
+    uint64_t block_end = last ? index->original_size : offsets[3];
+    uint64_t start = request->start > offsets[1] ? request->start : offsets[1];
+    uint64_t end = request->end < block_end ? request->end : block_end;
+    uint64_t skip = start - offsets[1];
+    int64_t got;
+
+    set_cursor(cursor, offsets[0], last ? file->size - TRAILER_SIZE : offsets[2]);
+    for (; skip > 0; skip -= (uint64_t)got) {
+        got = inflate_some(file, cursor, cursor->skipped,
+                           skip < PZ_WINDOW_SIZE ? (size_t)skip : PZ_WINDOW_SIZE);
+        if (got <= 0)
+            return got ? (int)got : PINGZ_DATA_ERROR;
+    }
+    got = inflate_some(file, cursor, request->out + (start - request->start), (size_t)(end - start));
+    if (got >= 0 && (uint64_t)got != end - start)
+        return PINGZ_DATA_ERROR;
+    if (got >= 0 && end == block_end) { /* if the block does not end here, the index is wrong */
+        got = inflate_some(file, cursor, cursor->skipped, 1);
+        if (got > 0 || (got == 0 && (cursor->stream_end != last || cursor->strm.avail_in || cursor->next != cursor->end)))
+            return PINGZ_DATA_ERROR;
+    }
+    return got < 0 ? (int)got : PINGZ_OK;
+}
+
+/* Check that the last block ends where the file does, and has the expected length. If not, there are several
+ * members or other data after the first, or the index belongs to an older file. */
+static int check_last_block(pingz_file *file) {
+    uint8_t byte;
+    pz_request request = {.file = file, .out = &byte};
+    pz_cursor *cursor = new_cursor(-MAX_WBITS);
+
+    if (cursor == NULL)
+        return PINGZ_MEMORY_ERROR;
+    request.start = file->index.original_size - 1;
+    request.end = file->index.original_size;
+    int err = read_block(&request, cursor, file->index.num_blocks - 1);
+    free_cursor(cursor);
+    return err;
+}
+
+static int find_blocks(pingz_file *file) {
+    uint8_t trailer[TRAILER_SIZE];
+    int err = read_file(file, trailer, TRAILER_SIZE, file->size - TRAILER_SIZE);
+
+    if (err)
+        return err;
+    uint32_t stored_len = pz_get_le(trailer + 4, 4);
+    if (!load_index(file, stored_len) || check_last_block(file) != PINGZ_OK) {
+        file->index.num_blocks = 0;
+        if (file->block_size)
+            err = scan_markers(file, stored_len);
+        if (!err && file->index.num_blocks)
+            err = check_last_block(file);
+    }
+    if (err)
+        file->index.num_blocks = 0;
+    if (err == PINGZ_DATA_ERROR) /* decompress in order */
+        err = PINGZ_OK;
+    file->searched = !err;
+    return err;
+}
+
+static pz_thread_ret PZ_THREAD_CALL read_thread(void *arg) {
+    pz_request *request = arg;
+    const pz_index *index = &request->file->index;
+    pz_cursor *cursor = new_cursor(-MAX_WBITS);
+    int err = cursor == NULL ? PINGZ_MEMORY_ERROR : PINGZ_OK;
+
+    for (;;) {
+        pz_mutex_lock(&request->mutex);
+        if (err)
+            request->err = err;
+        size_t number = request->next_block++;
+        int done = request->err || number >= index->num_blocks || index->offsets[2 * number + 1] >= request->end;
+        pz_mutex_unlock(&request->mutex);
+        if (done)
+            break;
+        err = read_block(request, cursor, number);
+    }
+    free_cursor(cursor);
+    return 0;
+}
+
+static int64_t read_blocks(pingz_file *file, uint8_t *out, size_t len, uint64_t offset) {
+    const pz_index *index = &file->index;
+    pz_request request = {0};
+    size_t low = 0;
+    size_t high = index->num_blocks;
+
+    if (offset >= index->original_size)
+        return 0;
+    if (len > index->original_size - offset)
+        len = (size_t)(index->original_size - offset);
+    while (high - low > 1) { /* find the last block that starts at or before offset */
+        size_t middle = low + (high - low) / 2;
+        if (index->offsets[2 * middle + 1] <= offset)
+            low = middle;
+        else
+            high = middle;
+    }
+    request.file = file;
+    request.out = out;
+    request.start = offset;
+    request.end = offset + len;
+    request.next_block = low;
+    pz_mutex_init(&request.mutex);
+
+    pz_thread *threads = malloc((size_t)file->threads * sizeof(*threads));
+    int32_t num_threads = 0;
+    /* The calling thread does the same work, so that failing to create others is not an error */
+    while (threads != NULL && num_threads + 1 < file->threads && low + (size_t)num_threads + 1 < index->num_blocks &&
+           index->offsets[2 * (low + (size_t)num_threads + 1) + 1] < request.end &&
+           pz_thread_create(&threads[num_threads], read_thread, &request) == 0)
+        num_threads++;
+    read_thread(&request);
+    while (num_threads > 0)
+        pz_thread_join(threads[--num_threads]);
+    free(threads);
+    pz_mutex_destroy(&request.mutex);
+    return request.err ? request.err : (int64_t)len;
+}
+
+/* ===========================================================================
+ * Read any gzip file in order
+ */
+
+/* After a member, start the next. Anything else that follows is ignored, as gzip does. */
+static int next_member(pingz_file *file) {
+    pz_cursor *cursor = file->cursor;
+    zng_stream *strm = &cursor->strm;
+    int err = strm->avail_in < 2 ? fill(file, cursor) : PINGZ_OK;
+
+    if (!err && strm->avail_in >= 2 && pz_get_le(strm->next_in, 2) == 0x8b1f) {
+        zng_inflateReset(strm);
+        cursor->stream_end = 0;
+    }
+    return err;
+}
+
+static int64_t read_in_order(pingz_file *file, uint8_t *out, size_t len, uint64_t offset) {
+    pz_cursor *cursor = file->cursor;
+    size_t done = 0;
+
+    if (file->position == 0 || offset < file->position) {
+        file->position = 0;
+        set_cursor(cursor, 0, file->size);
+    }
+    while (done < len && !cursor->stream_end) {
+        uint64_t skip = offset > file->position ? offset - file->position : 0;
+        uint8_t *dest = skip ? cursor->skipped : out + done;
+        size_t size = !skip ? len - done : skip < PZ_WINDOW_SIZE ? (size_t)skip : PZ_WINDOW_SIZE;
+        int64_t got = inflate_some(file, cursor, dest, size);
+        int err = got < 0                ? (int)got
+                  : cursor->stream_end   ? next_member(file)
+                  : (size_t)got < size ? PINGZ_DATA_ERROR /* unexpected end of file */
+                                         : PINGZ_OK;
+        if (err) {
+            file->position = 0;
+            return err;
+        }
+        file->position += (uint64_t)got;
+        if (!skip)
+            done += (size_t)got;
+    }
+    return (int64_t)done;
+}
+
+/* ===========================================================================
+ * The functions of pingz.h
+ */
+
+/* Allocate the length stored at the end, if that is possible. It is wrong for several members, and above
+ * 4 GiB; the buffer then grows. */
+static void allocate_output(FILE *file, pz_buffer *output) {
+    uint8_t stored_len[4];
+    int64_t size = fseeko(file, -4, SEEK_END) == 0 ? (int64_t)ftello(file) : 0;
+
+    if (size > 0 && fread(stored_len, 1, 4, file) == 4) {
+        output->size = pz_get_le(stored_len, 4);
+        if (output->size / 1032 > (uint64_t)size) /* more than deflate can compress */
+            output->size = 0;
+        if (output->size > output->max_size)
+            output->size = output->max_size;
+    }
+    if (output->size == 0) /* an empty file also needs a pointer */
+        output->size = 1;
+    output->data = malloc(output->size);
+    if (output->data == NULL)
+        output->size = 0;
+}
+
+int pingz_read_file(const char *path, void **data, size_t *len, size_t max_len, int threads) {
+    pz_source src = {0};
+    pz_buffer output = {.max_size = max_len ? max_len : SIZE_MAX};
+    pz_header header;
+    pz_totals totals;
+    int err = PINGZ_OK;
+
+    *data = NULL;
+    *len = 0;
+    if ((src.file = fopen(path, "rb")) == NULL)
+        return PINGZ_IO_ERROR;
+    allocate_output(src.file, &output);
+    rewind(src.file);
+    src.output = &output;
+    src.buf = src.next = malloc(PZ_BUF_SIZE);
+    if (src.buf == NULL || output.data == NULL)
+        err = PINGZ_MEMORY_ERROR;
+    else if (pz_fill(&src, PZ_BUF_SIZE / 2) != 0)
+        err = PINGZ_IO_ERROR;
+    else if (pz_read_header(src.next, src.avail, &header) != 0 || header.format != PZ_GZIP)
+        err = PINGZ_DATA_ERROR;
+    else if (pz_inflate(&src, NULL, count_threads(threads), 0, &totals) != 0)
+        err = output.too_small     ? PINGZ_SIZE_ERROR
+              : output.no_memory ? PINGZ_MEMORY_ERROR
+              : ferror(src.file) ? PINGZ_IO_ERROR
+                                 : PINGZ_DATA_ERROR;
+    fclose(src.file);
+    free(src.buf);
+    if (err) {
+        free(output.data);
+        return err;
+    }
+    *data = output.data;
+    *len = output.len;
+    return PINGZ_OK;
+}
+
+void pingz_free(void *data) {
+    free(data);
+}
+
+int pingz_open(pingz_file **result, const char *path, int threads) {
+    pingz_file *file = calloc(1, sizeof(*file));
+    size_t path_len = strlen(path);
+    pz_header header;
+    int err;
+
+    *result = NULL;
+    if (file == NULL)
+        return PINGZ_MEMORY_ERROR;
+    pz_mutex_init(&file->file_mutex);
+    pz_mutex_init(&file->mutex);
+    file->cursor = new_cursor(MAX_WBITS + 16); /* gzip, with its checksum */
+    file->index_path = malloc(path_len + 4);
+    if (file->cursor == NULL || file->index_path == NULL)
+        err = PINGZ_MEMORY_ERROR;
+    else if ((file->file = fopen(path, "rb")) == NULL || fseeko(file->file, 0, SEEK_END) != 0)
+        err = PINGZ_IO_ERROR;
+    else {
+        zng_stream *strm = &file->cursor->strm;
+        file->size = (uint64_t)ftello(file->file);
+        set_cursor(file->cursor, 0, file->size);
+        err = fill(file, file->cursor);
+        if (!err && (pz_read_header(strm->next_in, strm->avail_in, &header) != 0 || header.format != PZ_GZIP ||
+                     file->size < header.size + TRAILER_SIZE))
+            err = PINGZ_DATA_ERROR;
+    }
+    if (err) {
+        pingz_close(file);
+        return err;
+    }
+    memcpy(file->index_path, path, path_len);
+    memcpy(file->index_path + path_len, "idx", 4);
+    file->threads = count_threads(threads);
+    file->header_size = (uint32_t)header.size;
+    file->first_block = header.first_block;
+    file->block_size = header.first_block ? header.block_size : 0;
+    *result = file;
+    return PINGZ_OK;
+}
+
+int64_t pingz_read_at(pingz_file *file, void *buf, size_t len, uint64_t offset) {
+    int64_t got = PINGZ_OK;
+
+    pz_mutex_lock(&file->mutex);
+    /* Reading only a header should not read the whole file */
+    int in_first_block = offset < file->first_block && len <= file->first_block - offset;
+    if (!file->searched && !in_first_block)
+        got = find_blocks(file);
+    int has_blocks = file->index.num_blocks > 0;
+    if (got == PINGZ_OK && !has_blocks)
+        got = read_in_order(file, buf, len, offset);
+    pz_mutex_unlock(&file->mutex);
+    return got == PINGZ_OK && has_blocks ? read_blocks(file, buf, len, offset) : got;
+}
+
+void pingz_close(pingz_file *file) {
+    if (file == NULL)
+        return;
+    if (file->file != NULL)
+        fclose(file->file);
+    free_cursor(file->cursor);
+    pz_mutex_destroy(&file->file_mutex);
+    pz_mutex_destroy(&file->mutex);
+    free(file->index.offsets);
+    free(file->index_path);
+    free(file);
+}
+
+int pingz_write(const char *path, const void *header, size_t header_len, const void *data, size_t len, int level,
+                int threads) {
+    pz_options opts = {0};
+    FILE *out = fopen(path, "wb");
+
+    if (out == NULL)
+        return PINGZ_IO_ERROR;
+    opts.level = level;
+    opts.threads = count_threads(threads);
+    opts.block_size = 1024 * 1024;
+    opts.independent = 1;
+    opts.fit_images = 1;
+    opts.memory[0].data = header;
+    opts.memory[0].len = header_len;
+    opts.memory[1].data = data;
+    opts.memory[1].len = len;
+    int err = pz_deflate(NULL, out, &opts) == 0 ? PINGZ_OK : ferror(out) ? PINGZ_IO_ERROR : PINGZ_MEMORY_ERROR;
+    if (fclose(out) != 0 && !err)
+        err = PINGZ_IO_ERROR;
+    struct stat info;
+    if (err && lstat(path, &info) == 0 && S_ISREG(info.st_mode)) /* not a link or device */
+        remove(path);
+    return err;
+}

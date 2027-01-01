@@ -107,9 +107,9 @@ def benchmark(args):
     for tool in ("libdeflate-gzip", "rapidgzip"):
         if shutil.which(tool):
             decompressors[tool] = [tool, "-dc"]
-    for source, command in (("pingz", [args.pingz]), *list({"pigz": [path] for path in pigz.values()}.items())[:1]):
+    for source, path in [("pingz", args.pingz)] + [("pigz", path) for path in pigz.values()][:1]:
         compressed = os.path.join(CACHE, "bench.gz")
-        output_size(command, data, compressed)
+        output_size([path], data, compressed)
         for tool, decompress in decompressors.items():
             add("decompress", tool, decompress, compressed, source=source)
         os.remove(compressed)

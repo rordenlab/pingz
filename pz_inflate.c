@@ -1,4 +1,4 @@
-/* pz_inflate.c -- serial and parallel gzip decompression
+/* pz_inflate.c -- serial and parallel decompression of deflate data
  * Copyright (C) 2026 pingz contributors
  * For conditions of distribution and use, see copyright notice in LICENSE.md
  */
@@ -26,23 +26,30 @@
 #include "pz.h"
 #include "pz_ring.h"
 
-#define MARKER_SIZE 9
 #define SHORT_MARKER_SIZE 4
-/* Segments that end with a short marker have at least this size, which is small enough that they always
- * decompress to less than MAX_SEGMENT before that marker is searched */
-#define MIN_SEGMENT (8 * 1024)
+/* A marker is only searched for after this much input, as tiny segments would be slow. Deflate compresses
+ * by at most 1032, so this much always decompresses to less than MAX_SEGMENT. */
+#define MIN_SEGMENT (MAX_SEGMENT / 1032)
 /* How much of a member is searched for a marker before giving up on using threads */
 #define MAX_SEARCH (2 * 1024 * 1024)
 /* With fewer threads, decompressing twice is slower than using one thread */
 #define MIN_THREADS_SHORT 4
 /* Limits the memory used per segment, for both its compressed and decompressed data. Larger ones are
  * decompressed by the calling thread. */
-#define MAX_SEGMENT (16 * 1024 * 1024)
+#define MAX_SEGMENT (8 * 1024 * 1024)
 
 /* Value of data_type when inflate has used all bits up to the end of a block that is not the last */
 #define BETWEEN_BLOCKS 128
 
+/* What a segment needs to know of the one before it */
+typedef struct pz_link_s {
+    uint8_t table[256 + PZ_WINDOW_SIZE]; /* the numbers 0 to 255, and the window */
+    uint32_t window_len;
+    int good;
+} pz_link;
+
 typedef struct pz_segment_s {
+    pz_link link;
     uint8_t *in;
     uint8_t *out;
     uint8_t *out2;          /* the same decompressed with the second window */
@@ -52,26 +59,20 @@ typedef struct pz_segment_s {
     size_t in_len;
     size_t out_len;
     size_t unused;          /* bytes of input after the end of the deflate stream */
-    uint32_t crc;
+    uint32_t check;
     int usable;             /* the output is right if the link to this segment is good */
     int stream_end;
     int linked;             /* the worker has passed a link to the next segment */
 } pz_segment;
 
-typedef struct pz_link_s {
-    uint8_t table[256 + PZ_WINDOW_SIZE]; /* the numbers 0 to 255, and the window */
-    size_t window_len;
-    int good;
-} pz_link;
-
 typedef struct pz_inflater_s {
     pz_ring ring;
-    pz_segment *segments;
-    pz_link *links;         /* one more than segments, as the oldest and the next one can both be in use */
+    pz_segment *segments;   /* one more than the ring has, as the newest one also passes on a link */
     uint8_t window1[PZ_WINDOW_SIZE];
     uint8_t window2[PZ_WINDOW_SIZE];
     size_t marker_size;
-    pz_source file;         /* only used by the thread that reads */
+    pz_source file;         /* only used by the thread that reads, except for the format */
+    uint8_t file_buf[PZ_BUF_SIZE];
     pz_thread reader;
     pz_thread *workers;
     int32_t num_workers;
@@ -79,35 +80,24 @@ typedef struct pz_inflater_s {
     uint64_t current_number;
 } pz_inflater;
 
-/* A member of which the calling thread writes the output */
-typedef struct pz_member_s {
-    zng_stream *strm;
-    int strm_active;        /* strm has the state at the current position */
-    uint32_t crc;
-    uint64_t total;
-} pz_member;
-
-/* Return the end of the first marker, or NULL. Compares the last byte first, so that most steps skip
- * the length of the marker. */
-static const uint8_t *find_marker(const uint8_t *data, size_t len, size_t marker_size) {
-    static const uint8_t marker[MARKER_SIZE] = {0, 0, 0xff, 0xff, 0, 0, 0, 0xff, 0xff};
-
-    for (size_t i = marker_size - 1; i < len;) {
-        if (data[i] == 0xff) {
-            if (memcmp(data + i + 1 - marker_size, marker + MARKER_SIZE - marker_size, marker_size) == 0)
-                return data + i + 1;
-            i++;
-        } else
-            i += data[i] == 0 ? 2 : marker_size;
-    }
-    return NULL;
+static pz_segment *get_segment(pz_inflater *inflater, uint64_t number) {
+    return &inflater->segments[number % (inflater->ring.size + 1)];
 }
 
-/* Enlarge a buffer to at least need bytes. Returns 0, or -1 if out of memory. */
-static int grow(uint8_t **buf, size_t *size, size_t need) {
+static int no_memory(const pz_source *src) {
+    if (src->output != NULL)
+        src->output->no_memory = 1;
+    return pz_error("out of memory");
+}
+
+/* Enlarge a buffer to at least need bytes, and at most max_size if that is enough. Returns 0, or -1 if out of
+ * memory. */
+static int grow(uint8_t **buf, size_t *size, size_t need, size_t max_size) {
     if (need <= *size)
         return 0;
-    size_t new_size = need > 2 * *size ? need : 2 * *size;
+    size_t new_size = *size > max_size / 2 ? max_size : 2 * *size;
+    if (new_size < need)
+        new_size = need;
     uint8_t *grown = realloc(*buf, new_size);
     if (grown == NULL)
         return -1;
@@ -122,23 +112,23 @@ static int grow(uint8_t **buf, size_t *size, size_t need) {
 
 /* Read up to and including the next marker. Returns 0, or -1 after an error. */
 static int read_segment(pz_source *file, pz_segment *segment, size_t marker_size) {
-    size_t min_size = marker_size == SHORT_MARKER_SIZE ? MIN_SEGMENT : 0;
-
     segment->in_len = 0;
     for (;;) {
         if (pz_fill(file, PZ_BUF_SIZE / 2))
             return -1;
-        size_t skip = segment->in_len < min_size ? min_size - segment->in_len : 0;
+        size_t skip = segment->in_len < MIN_SEGMENT ? MIN_SEGMENT - segment->in_len : 0;
         const uint8_t *marker_end = NULL;
         if (skip < file->avail)
-            marker_end = find_marker(file->next + skip, file->avail - skip, marker_size);
+            marker_end = pz_find_marker(file->next + skip, file->avail - skip, marker_size);
         size_t len = file->avail;
         if (marker_end != NULL)
             len = (size_t)(marker_end - file->next);
         else if (!feof(file->file))
             len -= marker_size - 1; /* may be the start of a marker */
-        if (grow(&segment->in, &segment->in_size, segment->in_len + len))
-            return pz_error("out of memory");
+        if (len == 0) /* the end of the file; segment->in may be NULL */
+            return 0;
+        if (grow(&segment->in, &segment->in_size, segment->in_len + len, SIZE_MAX))
+            return no_memory(file);
         memcpy(segment->in + segment->in_len, file->next, len);
         segment->in_len += len;
         file->next += len;
@@ -153,7 +143,7 @@ static pz_thread_ret PZ_THREAD_CALL read_thread(void *arg) {
     pz_ring *ring = &inflater->ring;
 
     for (uint64_t number = 0; pz_ring_wait_free(ring, number); number++) {
-        pz_segment *segment = &inflater->segments[number % ring->size];
+        pz_segment *segment = get_segment(inflater, number);
         if (read_segment(&inflater->file, segment, inflater->marker_size))
             pz_ring_fail(ring);
         else if (segment->in_len == 0)
@@ -177,7 +167,8 @@ static int inflate_segment(zng_stream *strm, pz_segment *segment, const uint8_t 
     strm->next_in = segment->in;
     strm->avail_in = (uint32_t)segment->in_len;
     do {
-        if (strm->total_out >= MAX_SEGMENT || grow(out, out_size, strm->total_out ? strm->total_out + 1 : 1024 * 1024))
+        if (strm->total_out >= MAX_SEGMENT ||
+            grow(out, out_size, strm->total_out ? strm->total_out + 1 : 1024 * 1024, SIZE_MAX))
             return 0;
         strm->next_out = *out + strm->total_out;
         strm->avail_out = (uint32_t)(*out_size - strm->total_out);
@@ -217,56 +208,46 @@ static void make_windows(pz_inflater *inflater) {
     }
 }
 
-/* Get what a segment needs to know of the one before it */
-static pz_link *get_link(pz_inflater *inflater, uint64_t number) {
-    return &inflater->links[number % (inflater->ring.size + 1)];
-}
-
 /* Get the window at the end of a segment */
-static void next_window(pz_link *next, const pz_link *link, const pz_segment *segment) {
+static void next_window(pz_link *next, const pz_segment *segment) {
+    const pz_link *link = &segment->link;
     size_t added = segment->out_len < PZ_WINDOW_SIZE ? segment->out_len : PZ_WINDOW_SIZE;
     size_t kept = link->window_len < PZ_WINDOW_SIZE - added ? link->window_len : PZ_WINDOW_SIZE - added;
 
     memcpy(next->table + 256, link->table + 256 + link->window_len - kept, kept);
     memcpy(next->table + 256 + kept, segment->out + segment->out_len - added, added);
-    next->window_len = kept + added;
+    next->window_len = (uint32_t)(kept + added);
 }
 
 static void run_job(pz_inflater *inflater, zng_stream *strm, uint64_t number) {
     pz_ring *ring = &inflater->ring;
-    pz_segment *segment = &inflater->segments[number % ring->size];
-    const pz_link *link = get_link(inflater, number);
-    pz_link *next = get_link(inflater, number + 1);
+    pz_segment *segment = get_segment(inflater, number);
+    const pz_link *link = &segment->link;
 
     segment->usable = 0;
     segment->linked = 0;
-    int complete = inflate_segment(strm, segment, NULL, &segment->out, &segment->out_size);
-    int needs_window = !complete;
-    if (needs_window)
-        complete = inflate_segment(strm, segment, inflater->window1, &segment->out, &segment->out_size) &&
-                   inflate_segment(strm, segment, inflater->window2, &segment->out2, &segment->out2_size);
-    /* If a segment needs no window, do not wait. The calling thread then checks the link. */
-    if (complete && !needs_window && !pz_ring_wait_link(ring, number, 0)) {
-        segment->crc = zng_crc32_z(0, segment->out, segment->out_len);
-        segment->usable = 1;
+    int needs_window = !inflate_segment(strm, segment, NULL, &segment->out, &segment->out_size);
+    if (needs_window && (!inflate_segment(strm, segment, inflater->window1, &segment->out, &segment->out_size) ||
+                         !inflate_segment(strm, segment, inflater->window2, &segment->out2, &segment->out2_size)))
         return;
-    }
+    /* If a segment needs no window, do not wait. The calling thread checks the link. */
+    int good = pz_ring_wait_link(ring, number, needs_window) && link->good;
     /* With a shorter window, a reference to data before the start of the member would go unnoticed */
-    if (!complete || !pz_ring_wait_link(ring, number, 1) || !link->good ||
-        (needs_window && link->window_len < PZ_WINDOW_SIZE))
+    if (needs_window && (!good || link->window_len < PZ_WINDOW_SIZE))
         return;
     size_t tail = segment->out_len < PZ_WINDOW_SIZE ? 0 : segment->out_len - PZ_WINDOW_SIZE;
     if (needs_window)
         resolve(segment, tail, segment->out_len, link);
-    if (!segment->stream_end) {
-        next_window(next, link, segment);
+    if (good && !segment->stream_end) {
+        pz_link *next = &get_segment(inflater, number + 1)->link;
+        next_window(next, segment);
         next->good = 1;
         segment->linked = 1;
         pz_ring_link(ring);
     }
     if (needs_window)
         resolve(segment, 0, tail, link);
-    segment->crc = zng_crc32_z(0, segment->out, segment->out_len);
+    segment->check = pz_checksum(inflater->file.format, segment->out, segment->out_len);
     segment->usable = 1;
 }
 
@@ -290,16 +271,14 @@ static void stop_threads(pz_inflater *inflater, int have_reader) {
         pz_thread_join(inflater->reader);
     while (inflater->num_workers > 0)
         pz_thread_join(inflater->workers[--inflater->num_workers]);
-    for (uint64_t i = 0; i < inflater->ring.size; i++) {
+    for (uint64_t i = 0; inflater->segments != NULL && i <= inflater->ring.size; i++) {
         free(inflater->segments[i].in);
         free(inflater->segments[i].out);
         free(inflater->segments[i].out2);
     }
     pz_ring_destroy(&inflater->ring);
-    free(inflater->file.buf);
     free(inflater->workers);
     free(inflater->segments);
-    free(inflater->links);
     free(inflater);
 }
 
@@ -311,27 +290,23 @@ static void start_threads(pz_source *src, int32_t threads, size_t marker_size, i
     uint64_t num_segments = 2 * (uint64_t)threads;
     pz_inflater *inflater = calloc(1, sizeof(*inflater));
 
-    if (inflater == NULL)
-        return;
-    inflater->segments = calloc((size_t)num_segments, sizeof(*inflater->segments));
-    inflater->links = calloc((size_t)num_segments + 1, sizeof(*inflater->links));
-    inflater->workers = malloc((size_t)threads * sizeof(*inflater->workers));
-    inflater->file = *src;
-    inflater->file.buf = inflater->file.next = malloc(PZ_BUF_SIZE);
-    if (inflater->segments == NULL || inflater->links == NULL || inflater->workers == NULL || inflater->file.buf == NULL ||
-        pz_ring_init(&inflater->ring, num_segments) != 0) {
-        free(inflater->file.buf);
-        free(inflater->workers);
-        free(inflater->segments);
-        free(inflater->links);
+    if (inflater == NULL || pz_ring_init(&inflater->ring, num_segments) != 0) {
         free(inflater);
         return;
     }
+    inflater->segments = calloc((size_t)num_segments + 1, sizeof(*inflater->segments));
+    inflater->workers = malloc((size_t)threads * sizeof(*inflater->workers));
+    if (inflater->segments == NULL || inflater->workers == NULL) {
+        stop_threads(inflater, 0);
+        return;
+    }
+    inflater->file = *src;
+    inflater->file.buf = inflater->file.next = inflater->file_buf;
     make_windows(inflater);
     for (size_t i = 0; i < (num_segments + 1) * 256; i++)
-        inflater->links[i / 256].table[i % 256] = (uint8_t)i;
+        inflater->segments[i / 256].link.table[i % 256] = (uint8_t)i;
     inflater->marker_size = marker_size;
-    inflater->links[0].good = at_start;
+    inflater->segments[0].link.good = at_start;
     pz_ring_link(&inflater->ring);
     memcpy(inflater->file.buf, src->next, src->avail);
     while (inflater->num_workers < threads &&
@@ -351,13 +326,13 @@ static void start_threads(pz_source *src, int32_t threads, size_t marker_size, i
 
 /* Use threads if the header describes blocks, or if there is a marker in the available input */
 static void consider_threads(pz_source *src, uint32_t block_size, int32_t threads, int at_start) {
-    size_t marker_size = MARKER_SIZE;
+    size_t marker_size = PZ_MARKER_SIZE;
 
     if (threads == 1 || src->inflater != NULL || src->no_marker)
         return;
-    if (!block_size && find_marker(src->next, src->avail, MARKER_SIZE) == NULL) {
+    if (!block_size && pz_find_marker(src->next, src->avail, PZ_MARKER_SIZE) == NULL) {
         marker_size = SHORT_MARKER_SIZE;
-        if (threads < MIN_THREADS_SHORT || find_marker(src->next, src->avail, SHORT_MARKER_SIZE) == NULL) {
+        if (threads < MIN_THREADS_SHORT || pz_find_marker(src->next, src->avail, SHORT_MARKER_SIZE) == NULL) {
             src->no_marker = 1; /* searching again for each small member would be slow */
             return;
         }
@@ -366,8 +341,8 @@ static void consider_threads(pz_source *src, uint32_t block_size, int32_t thread
 }
 
 /* Make the next segment the available input. All earlier input must have been used. strm has the state
- * after it, or is NULL if this is not inside a deflate stream. Returns NULL at the end of the file or
- * after an error. */
+ * after it, or is NULL if a worker decompressed that input or it was not deflate data. Returns NULL at
+ * the end of the file or after an error. */
 static const pz_segment *next_segment(pz_source *src, zng_stream *strm) {
     pz_inflater *inflater = src->inflater;
     pz_ring *ring = &inflater->ring;
@@ -375,15 +350,12 @@ static const pz_segment *next_segment(pz_source *src, zng_stream *strm) {
     if (inflater->current != NULL) {
         const pz_segment *segment = inflater->current;
         if (!segment->linked) {
-            const pz_link *link = get_link(inflater, inflater->current_number);
-            pz_link *next = get_link(inflater, inflater->current_number + 1);
-            uint32_t window_len = 0;
+            pz_link *next = &get_segment(inflater, inflater->current_number + 1)->link;
             next->good = 1;
-            if (strm != NULL && strm->data_type == BETWEEN_BLOCKS) {
-                zng_inflateGetDictionary(strm, next->table + 256, &window_len);
-                next->window_len = window_len;
-            } else if (strm == NULL && link->good && segment->usable && !segment->stream_end)
-                next_window(next, link, segment);
+            if (strm != NULL && strm->data_type == BETWEEN_BLOCKS)
+                zng_inflateGetDictionary(strm, next->table + 256, &next->window_len);
+            else if (strm == NULL && segment->link.good && segment->usable && !segment->stream_end)
+                next_window(next, segment);
             else
                 next->good = 0;
             pz_ring_link(ring);
@@ -393,7 +365,7 @@ static const pz_segment *next_segment(pz_source *src, zng_stream *strm) {
     }
     if (!pz_ring_wait_done(ring, &inflater->current_number))
         return NULL;
-    inflater->current = &inflater->segments[inflater->current_number % ring->size];
+    inflater->current = get_segment(inflater, inflater->current_number);
     src->next = inflater->current->in;
     src->avail = inflater->current->in_len;
     return inflater->current;
@@ -414,7 +386,7 @@ int pz_fill(pz_source *src, size_t need) {
                 return pz_ring_has_failed(&src->inflater->ring) ? -1 : 0;
             uint8_t *joined = realloc(src->buf, PZ_BUF_SIZE + segment->in_len);
             if (joined == NULL)
-                return pz_error("out of memory");
+                return no_memory(src);
             memcpy(joined + kept, segment->in, segment->in_len);
             src->buf = src->next = joined;
             src->avail = kept + segment->in_len;
@@ -445,36 +417,52 @@ static int copy(pz_source *src, FILE *fout) {
  * Decompression
  */
 
-static int write_output(pz_member *member, FILE *fout, const uint8_t *data, size_t len, uint32_t crc) {
+static int write_output(const pz_source *src, pz_totals *totals, FILE *fout, const uint8_t *data, size_t len,
+                        uint32_t check) {
+    pz_buffer *output = src->output;
+
+    if (output != NULL) {
+        if (len > output->max_size - output->len) {
+            output->too_small = 1;
+            return -1;
+        }
+        if (grow(&output->data, &output->size, output->len + len, output->max_size))
+            return no_memory(src);
+        memcpy(output->data + output->len, data, len);
+        output->len += len;
+    }
     if (fout != NULL && fwrite(data, 1, len, fout) != len)
         return pz_error("write error");
-    member->crc = zng_crc32_combine(member->crc, crc, (z_off64_t)len);
-    member->total += len;
+    totals->check = pz_checksum_combine(src->format, totals->check, check, len);
+    totals->out += len;
     return 0;
 }
 
 /* Decompress the deflate stream of a member. Returns 0, or -1 after an error. */
-static int inflate_member(pz_source *src, FILE *fout, int32_t threads, pz_member *member, uint8_t *out_buf,
+static int inflate_member(pz_source *src, FILE *fout, int32_t threads, zng_stream *strm, uint8_t *out_buf,
                           pz_totals *totals) {
-    zng_stream *strm = member->strm;
-    const pz_link *link = NULL;
+    const pz_segment *segment = NULL;
+    int strm_active = 0;    /* strm has the state at the current position */
     uint64_t searched = 0;
     int32_t err = Z_OK;
 
     while (err != Z_STREAM_END) {
-        /* If the last call filled the output buffer, there may be more output without more input */
-        if (src->avail == 0 && (!member->strm_active || strm->avail_out != 0)) {
+        /* If the last call filled the output buffer inside a block, there may be more output without more
+         * input. Between blocks, another call would hide that state from next_segment. */
+        if (src->avail == 0 && (!strm_active || strm->avail_out != 0 || strm->data_type == BETWEEN_BLOCKS)) {
             if (src->inflater != NULL) {
-                const pz_segment *segment = next_segment(src, member->strm_active ? strm : NULL);
-                link = get_link(src->inflater, src->inflater->current_number);
-                if (segment != NULL && segment->usable && link->good) {
-                    if (write_output(member, fout, segment->out, segment->out_len, segment->crc))
+                segment = next_segment(src, strm_active ? strm : NULL);
+                if (segment != NULL && segment->usable && segment->link.good) {
+                    uint32_t check = segment->check;
+                    if (src->format != src->inflater->file.format) /* zip or zlib after a gzip member */
+                        check = pz_checksum(src->format, segment->out, segment->out_len);
+                    if (write_output(src, totals, fout, segment->out, segment->out_len, check))
                         return -1;
                     size_t used = segment->in_len - segment->unused;
                     src->next += used;
                     src->avail -= used;
                     totals->in += used;
-                    member->strm_active = 0;
+                    strm_active = 0;
                     if (segment->stream_end)
                         return 0;
                     continue;
@@ -494,11 +482,11 @@ static int inflate_member(pz_source *src, FILE *fout, int32_t threads, pz_member
             if (src->avail == 0)
                 return pz_error("corrupt: unexpected end of file");
         }
-        if (!member->strm_active) {
+        if (!strm_active) {
             zng_inflateReset(strm);
-            if (link != NULL && link->good)
-                zng_inflateSetDictionary(strm, link->table + 256, (uint32_t)link->window_len);
-            member->strm_active = 1;
+            if (segment != NULL && segment->link.good)
+                zng_inflateSetDictionary(strm, segment->link.table + 256, segment->link.window_len);
+            strm_active = 1;
         }
         strm->next_in = src->next;
         strm->avail_in = (uint32_t)src->avail;
@@ -511,13 +499,13 @@ static int inflate_member(pz_source *src, FILE *fout, int32_t threads, pz_member
         src->next += src->avail - strm->avail_in;
         src->avail = strm->avail_in;
         size_t have = PZ_BUF_SIZE - strm->avail_out;
-        if (write_output(member, fout, out_buf, have, zng_crc32_z(0, out_buf, have)))
+        if (write_output(src, totals, fout, out_buf, have, pz_checksum(src->format, out_buf, have)))
             return -1;
     }
     return 0;
 }
 
-/* Get the next header. Returns 1, 0 if the rest of the input is not gzip, or -1 after an error. */
+/* Get the next header. Returns 1, 0 if the rest of the input is not compressed, or -1 after an error. */
 static int next_header(pz_source *src, pz_header *header) {
     if (pz_fill(src, 1))
         return -1;
@@ -529,31 +517,70 @@ static int next_header(pz_source *src, pz_header *header) {
     return pz_read_header(src->next, src->avail, header) == 0;
 }
 
+/* Check and skip what follows the deflate data of a member */
+static int check_trailer(pz_source *src, const pz_header *header, const pz_totals *member) {
+    int zip = header->format == PZ_ZIP;
+    pz_totals stored = zip ? header->stored : *member;
+
+    if (!zip || header->has_descriptor) {
+        size_t length_size = header->zip64 ? 8 : 4;
+        /* gzip only has the length of the output, and zlib has no lengths */
+        size_t size = 4 + (zip ? 2 * length_size : header->format == PZ_GZIP ? 4 : 0);
+        if (pz_fill(src, zip ? size + 4 : size))
+            return -1;
+        /* A zip descriptor can start with a signature, which could also be the check value */
+        if (zip && src->avail >= 8 && pz_get_le(src->next, 4) == PZ_ZIP_DESCRIPTOR &&
+            (member->check != PZ_ZIP_DESCRIPTOR || pz_get_le(src->next + 4, 4) == PZ_ZIP_DESCRIPTOR)) {
+            src->next += 4;
+            src->avail -= 4;
+        }
+        if (src->avail < size)
+            return pz_error("corrupt: unexpected end of file");
+        stored.check = pz_get_check(header->format, src->next);
+        if (zip)
+            stored.in = pz_get_le(src->next + 4, 4);
+        if (header->format != PZ_ZLIB)
+            stored.out = pz_get_le(src->next + size - length_size, 4);
+        src->next += size;
+        src->avail -= size;
+    }
+    if (stored.check != member->check)
+        return pz_error("corrupt: incorrect data check");
+    if ((uint32_t)stored.in != (uint32_t)member->in || (uint32_t)stored.out != (uint32_t)member->out)
+        return pz_error("corrupt: incorrect length check");
+    return 0;
+}
+
 static int inflate_members(pz_source *src, FILE *fout, int32_t threads, zng_stream *strm, uint8_t *out_buf,
                            pz_totals *totals) {
     pz_header header;
     int found;
 
-    while ((found = next_header(src, &header)) == 1) {
-        pz_member member = {0};
-        member.strm = strm;
+    while ((found = next_header(src, &header)) == 1 && header.method == Z_DEFLATED) {
+        src->format = header.format;
+        pz_totals member = {.check = pz_checksum(header.format, NULL, 0)};
         src->next += header.size;
         src->avail -= header.size;
         consider_threads(src, header.block_size, threads, 1);
-        if (inflate_member(src, fout, threads, &member, out_buf, totals) || pz_fill(src, 8))
+        if (inflate_member(src, fout, threads, strm, out_buf, &member) || check_trailer(src, &header, &member))
             return -1;
-        if (src->avail < 8)
-            return pz_error("corrupt: unexpected end of file");
-        if (pz_get_le(src->next, 4) != member.crc)
-            return pz_error("corrupt: incorrect data check");
-        if (pz_get_le(src->next + 4, 4) != (uint32_t)member.total)
-            return pz_error("corrupt: incorrect length check");
-        src->next += 8;
-        src->avail -= 8;
-        totals->crc = zng_crc32_combine(totals->crc, member.crc, (z_off64_t)member.total);
-        totals->out += member.total;
+        totals->check =
+            totals->in ? pz_checksum_combine(header.format, totals->check, member.check, member.out) : member.check;
+        totals->in += member.in;
+        totals->out += member.out;
+        if (header.format != PZ_GZIP) {
+            if (pz_fill(src, 4))
+                return -1;
+            int complete = src->avail == 0 || (header.format == PZ_ZIP && src->avail >= 4 &&
+                                                 pz_get_le(src->next, 4) == PZ_ZIP_CENTRAL);
+            src->avail = 0;
+            if (complete)
+                return 0;
+            pz_error("warning: data after the first entry was ignored");
+            return 2;
+        }
     }
-    return found;
+    return found < 0 ? -1 : 0;
 }
 
 int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz_totals *totals) {
@@ -564,17 +591,19 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
     memset(totals, 0, sizeof(*totals));
     if (out_buf == NULL || zng_inflateInit2(&strm, -MAX_WBITS) != Z_OK) {
         free(out_buf);
-        return pz_error("out of memory");
+        return no_memory(src);
     }
     status = inflate_members(src, fout, threads, &strm, out_buf, totals);
     zng_inflateEnd(&strm);
     free(out_buf);
 
-    if (status == 0 && pass_through)
+    uint32_t magic = src->avail >= 2 ? pz_get_le(src->next, 2) : 0;
+    if (status == 0 && (magic == 0x8b1f || magic == 0x9d1f ||
+                        (src->avail >= 4 && pz_get_le(src->next, 4) == PZ_ZIP_LOCAL)))
+        /* gzip fails here too, but pigz ignores the rest and removes the file */
+        status = pz_error("corrupt: damaged or unsupported header");
+    else if (status == 0 && pass_through)
         status = copy(src, fout);
-    else if (status == 0 && src->avail >= 2 && src->next[0] == 0x1f && src->next[1] == 0x8b)
-        /* gzip fails here too, but pigz ignores the damaged member and removes the file */
-        status = pz_error("corrupt: damaged header");
     else if (status == 0 && src->avail && pz_verbosity > 1) {
         pz_error("warning: trailing junk was ignored");
         status = 1;

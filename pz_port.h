@@ -28,15 +28,20 @@
 #  define lstat _stat64
 #  define stat _stat64
 #  define fstat _fstat64
-#  define fseeko _fseeki64
-#  define ftello _ftelli64
+#  ifndef fseeko /* MinGW has these */
+#    define fseeko _fseeki64
+#    define ftello _ftelli64
+#  endif
 #  define pz_sync _commit
-#  define S_ISREG(mode) (((mode) & _S_IFMT) == _S_IFREG)
-#  define S_ISDIR(mode) (((mode) & _S_IFMT) == _S_IFDIR)
-#  define S_ISFIFO(mode) (((mode) & _S_IFMT) == _S_IFIFO)
+#  ifndef S_ISREG
+#    define S_ISREG(mode) (((mode) & _S_IFMT) == _S_IFREG)
+#    define S_ISDIR(mode) (((mode) & _S_IFMT) == _S_IFDIR)
+#    define S_ISFIFO(mode) (((mode) & _S_IFMT) == _S_IFIFO)
+#  endif
 #  define S_ISLNK(mode) 0
 #  define IS_SEPARATOR(character) ((character) == '/' || (character) == '\\' || (character) == ':')
 #  define SAME_FILE(a, b) ((void)(a), (void)(b), 0) /* there are no inode numbers */
+#  define MTIME_NSEC(info) 0 /* stat only has whole seconds */
 #else
 #  include <dirent.h>
 #  include <pthread.h>
@@ -46,6 +51,11 @@
 #  define PZ_CREATE_FLAGS (O_CREAT | O_EXCL | O_WRONLY)
 #  define IS_SEPARATOR(character) ((character) == '/')
 #  define SAME_FILE(a, b) ((a)->st_dev == (b)->st_dev && (a)->st_ino == (b)->st_ino)
+#  ifdef __APPLE__
+#    define MTIME_NSEC(info) ((info)->st_mtimespec.tv_nsec)
+#  else
+#    define MTIME_NSEC(info) ((info)->st_mtim.tv_nsec)
+#  endif
 #  ifdef F_FULLFSYNC /* on macOS, fsync leaves data in the cache of the drive */
 #    define pz_sync(fd) (fcntl(fd, F_FULLFSYNC) == -1 ? fsync(fd) : 0)
 #  else

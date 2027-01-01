@@ -9,6 +9,8 @@
 #include <string.h>
 #include <time.h>
 
+#include <zlib-ng.h>
+
 #include "pz.h"
 #include "pz_port.h"
 
@@ -122,7 +124,7 @@ static int confirm_overwrite(const char *path) {
  * Create a new output file. An existing one is removed instead of truncated, so that a link is replaced
  * and not followed.
  */
-static FILE *create_output(const char *path, const struct stat *input, int force) {
+static FILE *create_output(char *path, char *volatile *partial, const struct stat *input, int force) {
     struct stat existing;
 
     if (lstat(path, &existing) == 0) {
@@ -136,29 +138,28 @@ static FILE *create_output(const char *path, const struct stat *input, int force
         }
         unlink(path);
     }
+    *partial = path; /* before the file exists, as a signal can arrive at any time */
     /* Private until it gets the permissions of the input, if that is a file */
     int fd = open(path, PZ_CREATE_FLAGS, S_ISREG(input->st_mode) ? 0600 : 0666);
     FILE *fout = fd < 0 ? NULL : fdopen(fd, "wb");
-    if (fout == NULL)
+    if (fout == NULL) {
+        *partial = NULL;
         pz_error("cannot create %s: %s", path, strerror(errno));
+    }
     return fout;
 }
 
 /* ===========================================================================
- * Return why input that is not gzip is refused
+ * Return why input is refused
  */
-static const char *describe_format(const pz_source *src) {
+static const char *describe_format(const pz_source *src, const pz_header *header) {
     const uint8_t *magic = src->next;
 
     if (src->avail == 0)
         return "empty";
-    if (src->avail >= 2 && magic[0] == 0x1f && magic[1] == 0x9d)
-        return "compress (.Z) format is not supported";
-    if (src->avail >= 4 && memcmp(magic, "PK\3\4", 4) == 0)
-        return "zip format is not supported";
-    if (src->avail >= 2 && (magic[0] & 0x8f) == 8 && (magic[0] << 8 | magic[1]) % 31 == 0)
-        return "zlib format is not supported";
-    return "not in gzip format";
+    if (src->avail >= 4 && pz_get_le(magic, 4) == PZ_ZIP_LOCAL)
+        return header->format == PZ_ZIP ? "unsupported zip compression method" : "corrupt: damaged zip header";
+    return "not in a supported format";
 }
 
 /* ===========================================================================
@@ -166,6 +167,7 @@ static const char *describe_format(const pz_source *src) {
  */
 static void print_totals(const char *path, const pz_settings *settings, const pz_header *header,
                          const pz_totals *totals) {
+    static const char *const methods[] = {"gzip%2d  ", "zip%3d  ", "zlib%2d  ", "lzw     "}; /* by pz_format */
     static int first = 1;
     const char *name = path == NULL ? "<stdin>" : path;
     const char *suffix = find_suffix(name, settings->suffix);
@@ -173,12 +175,14 @@ static void print_totals(const char *path, const pz_settings *settings, const pz
     char when[16] = "------ -----";
     time_t mtime = (time_t)header->mtime;
     time_t now = time(NULL);
+    int no_check = header->format == PZ_LZW || (header->has_descriptor && !settings->test);
+    int no_size = !settings->test && (no_check || header->format == PZ_ZLIB);
 
     if (pz_verbosity == 0)
         return;
     if (header->name != NULL) {
         name = header->name;
-        name_len = (int)strlen(name);
+        name_len = (int)header->name_len;
     }
     if (first)
         printf("%scompressed   original reduced  name\n",
@@ -190,11 +194,15 @@ static void print_totals(const char *path, const pz_settings *settings, const pz
             int this_year = localtime(&now)->tm_year == then.tm_year;
             strftime(when, sizeof(when), this_year ? "%b %e %H:%M" : "%b %e  %Y", &then);
         }
-        printf("gzip 8  %08" PRIx32 "  %-12s  ", totals->crc, when);
+        printf(methods[header->format], header->method);
+        if (no_check)
+            printf("--------  %-12s  ", when);
+        else
+            printf("%08" PRIx32 "  %-12s  ", totals->check, when);
     }
     printf("%10" PRIu64 " %10" PRIu64, totals->in, totals->out);
     /* The size in the trailer is modulo 2^32, so it can be too small to be true */
-    if (totals->in > totals->out + (totals->out >> 10) + 12)
+    if (no_size || (header->format != PZ_LZW && totals->in > totals->out + (totals->out >> 10) + 12))
         printf("?  unk    ");
     else
         printf(" %6.1f%%  ", totals->out ? 100 - 100.0 * (double)totals->in / (double)totals->out : 0.0);
@@ -206,8 +214,9 @@ static void print_totals(const char *path, const pz_settings *settings, const pz
 /* ===========================================================================
  * Get sizes from the trailer at the end of the file, without decompressing
  */
-static int read_trailer(pz_source *src, size_t header_size, pz_totals *totals) {
+static int read_trailer(pz_source *src, const pz_header *header, pz_totals *totals) {
     uint8_t tail[8] = {0};
+    size_t trailer_size = header->format == PZ_GZIP ? 8 : header->format == PZ_ZLIB ? 4 : 0;
 
     for (;;) {
         size_t keep = src->avail < 8 ? src->avail : 8;
@@ -225,11 +234,12 @@ static int read_trailer(pz_source *src, size_t header_size, pz_totals *totals) {
         if (pz_fill(src, 1))
             return -1;
     }
-    if (src->total < header_size + 10)
-        return pz_error("skipping: not a valid gzip file");
-    totals->in = src->total - header_size - 8;
-    totals->crc = pz_get_le(tail, 4);
-    totals->out = pz_get_le(tail + 4, 4);
+    /* Empty deflate data has 2 bytes */
+    if (src->total < header->size + trailer_size + (trailer_size ? 2 : 0))
+        return pz_error("skipping: file is too short");
+    totals->in = src->total - header->size - trailer_size;
+    totals->check = pz_get_check(header->format, trailer_size == 8 ? tail : tail + 4);
+    totals->out = trailer_size == 8 ? pz_get_le(tail + 4, 4) : 0;
     return 0;
 }
 
@@ -262,7 +272,7 @@ static FILE *create_index(const char *path, FILE *fout, const struct stat *input
         pz_error("skipping: the index would replace the output");
         return NULL;
     }
-    return create_output(*name, input, settings->force);
+    return create_output(*name, &partial_index, input, settings->force);
 }
 
 /* ===========================================================================
@@ -290,13 +300,20 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
         if (src.buf == NULL)
             return pz_error("out of memory");
         status = pz_fill(&src, PZ_BUF_SIZE / 2);
-        if (status == 0 && pz_read_header(src.next, src.avail, &header) != 0 && (list_only || !pass_through))
-            status = pz_error("skipping: %s", describe_format(&src));
+        if (status == 0) {
+            int found = pz_read_header(src.next, src.avail, &header) == 0;
+            int supported = header.method == Z_DEFLATED || header.format == PZ_LZW;
+            if (found ? !supported && !list_only : list_only || !pass_through)
+                status = pz_error("skipping: %s", describe_format(&src, &header));
+        }
         /* The header's strings are in the input buffer, which will be reused */
-        header.name = name = header.name ? join("", 0, header.name) : NULL;
+        header.name = name = header.name ? join(header.name, header.name_len, "") : NULL;
         header.comment = comment = header.comment ? join("", 0, header.comment) : NULL;
         if (status == 0 && list_only) {
-            status = read_trailer(&src, header.size, &totals);
+            if (header.format == PZ_ZIP)
+                totals = header.stored;
+            else
+                status = read_trailer(&src, &header, &totals);
             if (status == 0)
                 print_totals(path, settings, &header, &totals);
         }
@@ -306,6 +323,8 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
         int64_t mtime = S_ISREG(info->st_mode) ? (int64_t)info->st_mtime : 0;
         if ((settings->store & PZ_NAME) && path != NULL)
             opts.header.name = pz_base_name(path);
+        else if (opts.header.format == PZ_ZIP)
+            opts.header.name = settings->alias;
         if ((settings->store & PZ_TIME) && mtime > 0 && mtime <= UINT32_MAX)
             opts.header.mtime = (uint32_t)mtime;
     }
@@ -315,11 +334,10 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
                                       : join(path, strlen(path), settings->suffix);
         if (output == NULL)
             status = pz_error("skipping: does not have a compressed suffix");
-        else if ((fout = create_output(output, info, settings->force)) == NULL)
+        else if ((fout = create_output(output, &partial_output, info, settings->force)) == NULL)
             status = -1;
         if (status)
             goto done;
-        partial_output = output;
     } else if (!settings->decompress && !settings->force && isatty(fileno(stdout))) {
         status = pz_error("compressed data not written to a terminal (use -f to force)");
         goto done;
@@ -328,14 +346,15 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
     if (pz_verbosity > 1 && !settings->list)
         fprintf(stderr, "%s to %s\n", path ? path : "<stdin>", output ? output : fout ? "<stdout>" : "<none>");
     if (settings->decompress) {
-        status = pz_inflate(&src, fout, settings->deflate.threads, pass_through, &totals);
+        status = header.format == PZ_LZW
+                     ? pz_unlzw(&src, fout, &totals)
+                     : pz_inflate(&src, fout, settings->deflate.threads, pass_through, &totals);
         if (settings->list && status >= 0)
             print_totals(path, settings, &header, &totals);
     } else {
         if (settings->index) {
             findex = create_index(path, fout, info, settings, &index_name);
             opts.index = &index;
-            partial_index = findex ? index_name : NULL;
             status = findex ? 0 : -1;
         }
         if (status == 0)
@@ -373,7 +392,7 @@ static int process_directory(const char *path, const pz_settings *settings) {
     /* Read all names first, because processing them changes the directory */
 #ifdef _WIN32
     char *pattern = join(prefix, strlen(prefix), "*");
-    struct _finddata64_t entry;
+    struct __finddata64_t entry;
     intptr_t dir = _findfirst64(pattern, &entry);
     free(pattern);
     for (int more = dir != -1; more; more = _findnext64(dir, &entry) == 0) {
@@ -395,14 +414,16 @@ static int process_directory(const char *path, const pz_settings *settings) {
         names[count++] = join(prefix, strlen(prefix), name);
     }
 #ifdef _WIN32
-    if (dir != -1)
+    int opened = dir != -1;
+    if (opened)
         _findclose(dir);
 #else
-    if (dir == NULL)
-        status = pz_error("cannot open directory: %s", strerror(errno));
-    else
+    int opened = dir != NULL;
+    if (opened)
         closedir(dir);
 #endif
+    if (!opened)
+        status = pz_error("cannot open directory: %s", strerror(errno));
     for (size_t i = 0; i < count; i++) {
         status |= pz_process(names[i], settings);
         free(names[i]);
@@ -414,10 +435,14 @@ static int process_directory(const char *path, const pz_settings *settings) {
 
 /* Remove a file that has been replaced by its compressed or decompressed version */
 static int remove_input(const char *path, const struct stat *info, int force) {
-    if (info->st_nlink > 1 && !force) {
-        pz_error("not removed because it has other hard links");
-        return 1;
-    }
+    struct stat now;
+
+    if (S_ISREG(info->st_mode) && (stat(path, &now) != 0 || now.st_ino != info->st_ino ||
+                                   now.st_size != info->st_size || now.st_mtime != info->st_mtime ||
+                                   MTIME_NSEC(&now) != MTIME_NSEC(info)))
+        return pz_error("not removed because it has changed");
+    if (info->st_nlink > 1 && !force)
+        return pz_error("not removed because it has other hard links");
     return unlink(path) == 0 ? 0 : pz_error("cannot remove: %s", strerror(errno));
 }
 
@@ -465,7 +490,8 @@ int pz_process(const char *path, const pz_settings *settings) {
         else {
             status = process_stream(fin, path, &info, settings);
             fclose(fin); /* Windows cannot remove an open file */
-            if (status >= 0 && !settings->keep && !settings->to_stdout && !settings->test && !settings->list)
+            if ((status == 0 || status == 1) && !settings->keep && !settings->to_stdout &&
+                !settings->test && !settings->list)
                 status |= remove_input(path, &info, settings->force);
         }
     }

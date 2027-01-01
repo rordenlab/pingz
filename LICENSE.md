@@ -1,5 +1,8 @@
 Copyright (C) 2026 pingz contributors
 
+pz_lzw.c is an altered version of code from pigz 2.8,
+Copyright (C) 2007-2023 Mark Adler, under the same terms.
+
 This software is provided 'as-is', without any express or implied
 warranty. In no event will the authors be held liable for any damages
 arising from the use of this software.

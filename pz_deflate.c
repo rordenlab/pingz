@@ -1,9 +1,9 @@
-/* pz_deflate.c -- parallel gzip compression
+/* pz_deflate.c -- parallel compression
  * Copyright (C) 2026 pingz contributors
  * For conditions of distribution and use, see copyright notice in LICENSE.md
  */
 
-/* The input is cut into blocks that are compressed separately and joined into one gzip member. The
+/* The input is cut into blocks that are compressed separately and joined into one deflate stream. The
  * calling thread reads, workers compress, and a writer thread emits the blocks in order.
  *
  * Independent blocks use no history, and each but the last ends with two empty stored blocks. The
@@ -19,7 +19,7 @@
 #include "pz.h"
 #include "pz_ring.h"
 
-/* With rsyncable, deflate blocks end where a rolling hash of the last 19 bytes has this value, which is
+/* With rsyncable, deflate blocks end where a rolling hash of the last 12 bytes has this value, which is
  * every 4096 bytes on average. A change in the input then only affects the output nearby. The hash and
  * its constants are those of pigz. */
 #define RSYNC_MASK 0xfffu
@@ -32,12 +32,13 @@ typedef struct pz_job_s {
     size_t read_len;        /* bytes in the buffer; those after in_len belong to the next job */
     size_t in_len;
     size_t out_len;
-    uint32_t crc;
+    uint32_t check;
     int last;
 } pz_job;
 
 typedef struct pz_deflater_s {
     FILE *fin;
+    pz_memory memory[2];
     FILE *fout;
     const pz_options *opts;
     pz_job *jobs;           /* num_jobs elements, used as described in pz_ring.h */
@@ -46,9 +47,8 @@ typedef struct pz_deflater_s {
     uint8_t start[PZ_NIFTI_SIZE]; /* the first start_len bytes of input */
     size_t start_len;
     uint32_t first_block;   /* length of the first block if it is different, or 0 */
-    uint32_t crc;           /* crc and total are only used by the thread that writes */
-    uint64_t total;
-    uint64_t out_total;
+    pz_totals totals;       /* only used by the thread that writes, as is header_size */
+    size_t header_size;
     pz_ring ring;           /* only used with more than one thread */
 } pz_deflater;
 
@@ -81,6 +81,23 @@ static size_t last_hit(const uint8_t *data, size_t len) {
     }
 }
 
+static size_t read_input(pz_deflater *state, uint8_t *dest, size_t len) {
+    if (state->fin != NULL) /* reading a terminal again after its end would wait for more input */
+        return feof(state->fin) ? 0 : fread(dest, 1, len, state->fin);
+    size_t done = 0;
+    for (int i = 0; i < 2; i++) {
+        pz_memory *part = &state->memory[i];
+        size_t count = part->len < len - done ? part->len : len - done;
+        if (count == 0) /* data may be NULL */
+            continue;
+        memcpy(dest + done, part->data, count);
+        part->data += count;
+        part->len -= count;
+        done += count;
+    }
+    return done;
+}
+
 /* ===========================================================================
  * Fill a job with the next block of input. Buffers are allocated on first use, so that small inputs
  * need little memory.
@@ -105,9 +122,8 @@ static int read_job(pz_deflater *state, pz_job *job, const pz_job *previous) {
         if (!state->opts->independent) /* a short block is preceded by its own history */
             memcpy(job->history, previous->in + previous->in_len - PZ_WINDOW_SIZE, PZ_WINDOW_SIZE);
     }
-    /* Reading a terminal again after its end would wait for more input */
-    job->read_len = kept + (feof(state->fin) ? 0 : fread(job->in + kept, 1, block_size - kept, state->fin));
-    if (ferror(state->fin))
+    job->read_len = kept + read_input(state, job->in + kept, block_size - kept);
+    if (state->fin != NULL && ferror(state->fin))
         return pz_error("read error");
     job->in_len = job->read_len;
     if (previous == NULL && state->first_block && state->first_block < job->read_len)
@@ -152,30 +168,16 @@ static int compress_job(const pz_deflater *state, zng_stream *strm, pz_job *job,
         memcpy(job->out + job->out_len, empty_block, sizeof(empty_block));
         job->out_len += sizeof(empty_block);
     }
-    job->crc = zng_crc32_z(0, job->in, job->in_len);
-    return 0;
-}
-
-static int add_to_index(pz_index *index, uint64_t compressed, uint64_t original) {
-    if (index->num_blocks == index->max_blocks) {
-        size_t max_blocks = index->max_blocks ? 2 * index->max_blocks : 256;
-        uint64_t *offsets = realloc(index->offsets, 2 * max_blocks * sizeof(*offsets));
-        if (offsets == NULL)
-            return pz_error("out of memory");
-        index->offsets = offsets;
-        index->max_blocks = max_blocks;
-    }
-    index->offsets[2 * index->num_blocks] = compressed;
-    index->offsets[2 * index->num_blocks + 1] = original;
-    index->num_blocks++;
+    job->check = pz_checksum(state->opts->header.format, job->in, job->in_len);
     return 0;
 }
 
 /* ===========================================================================
- * Write a job, with the gzip header before the first and the trailer after the last
+ * Write a job, with the header before the first and the trailer after the last
  */
 static int write_job(pz_deflater *state, const pz_job *job, int first) {
     FILE *fout = state->fout;
+    pz_totals *totals = &state->totals;
 
     if (first) {
         pz_header header = state->opts->header;
@@ -183,22 +185,21 @@ static int write_job(pz_deflater *state, const pz_job *job, int first) {
             header.first_block = (uint32_t)job->in_len;
             header.block_size = state->opts->block_size;
         }
-        state->out_total = pz_write_header(fout, &header, state->opts->level);
+        state->header_size = pz_write_header(fout, &header, state->opts->level);
     }
     pz_index *index = state->opts->index;
-    if (index != NULL && add_to_index(index, state->out_total, state->total))
-        return -1;
-    state->out_total += job->out_len;
+    if (index != NULL && pz_add_to_index(index, state->header_size + totals->in, totals->out))
+        return pz_error("out of memory");
     fwrite(job->out, 1, job->out_len, fout);
-    state->crc = zng_crc32_combine(state->crc, job->crc, (z_off64_t)job->in_len);
-    state->total += job->in_len;
+    totals->check = pz_checksum_combine(state->opts->header.format, totals->check, job->check, job->in_len);
+    totals->in += job->out_len;
+    totals->out += job->in_len;
     if (job->last) {
-        pz_put_le(fout, state->crc, 4);
-        pz_put_le(fout, state->total, 4);
+        pz_write_trailer(fout, &state->opts->header, state->header_size, totals);
         if (index != NULL) {
             index->block_size = state->opts->block_size;
-            index->compressed_size = state->out_total + 8;
-            index->original_size = state->total;
+            index->compressed_size = state->header_size + totals->in + 8;
+            index->original_size = totals->out;
         }
     }
     return ferror(fout) ? pz_error("write error") : 0;
@@ -319,13 +320,15 @@ int pz_deflate(FILE *fin, FILE *fout, const pz_options *opts) {
     int status;
 
     state.fin = fin;
+    memcpy(state.memory, opts->memory, sizeof(state.memory));
     state.fout = fout;
     if (opts->fit_images) {
-        state.start_len = fread(state.start, 1, sizeof(state.start), fin);
+        state.start_len = read_input(&state, state.start, sizeof(state.start));
         pz_fit_nifti(state.start, state.start_len, &state.first_block, &fitted.block_size);
         opts = &fitted;
     }
     state.opts = opts;
+    state.totals.check = pz_checksum(opts->header.format, NULL, 0);
     state.num_jobs = 2 * (uint64_t)opts->threads;
     state.jobs = calloc((size_t)state.num_jobs, sizeof(*state.jobs));
     if (state.jobs == NULL)

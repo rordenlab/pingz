@@ -1,4 +1,4 @@
-/* pz_format.c -- gzip headers, indexes and the layout of NIfTI images
+/* pz_format.c -- headers, checksums, indexes and the layout of NIfTI images
  * Copyright (C) 2026 pingz contributors
  * For conditions of distribution and use, see copyright notice in LICENSE.md
  */
@@ -10,7 +10,9 @@
  * The lengths are uncompressed bytes. The last block may be shorter.
  */
 
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include <zlib-ng.h>
 
@@ -21,6 +23,17 @@
 #define FLAG_NAME 8
 #define FLAG_COMMENT 16
 #define FLAG_RESERVED 0xe0
+#define BLOCKS_ID 0x5a50 /* "PZ" */
+
+#define ZIP_LOCAL_SIZE 30       /* without the name and extra field */
+#define ZIP_ENCRYPTED 1
+#define ZIP_DESCRIPTOR 8
+#define ZIP_UTF8 0x800
+#define ZIP_UNKNOWN 0xf7f0      /* all flags except those above and the deflate level */
+#define ZIP64_ID 1
+#define ZIP_TIME_ID 0x5455
+#define ZIP_NO_DATE (1 << 21 | 1 << 16) /* 1 January 1980, the first valid date */
+#define ZIP_VERSION 45          /* 4.5, the first with 64-bit lengths */
 
 void pz_put_le(FILE *fout, uint64_t value, int bytes) {
     for (; bytes > 0; bytes--, value >>= 8)
@@ -35,7 +48,210 @@ uint32_t pz_get_le(const uint8_t *src, int bytes) {
     return value;
 }
 
+/* ===========================================================================
+ * Zip files with one entry, laid out as by pigz: lengths are not known in advance, so they follow the data
+ * in 64 bits
+ */
+
+static uint32_t to_dos_time(uint32_t mtime) {
+    time_t seconds = (time_t)mtime;
+    const struct tm *local = localtime(&seconds);
+
+    if (local == NULL || local->tm_year < 80)
+        return ZIP_NO_DATE;
+    return (uint32_t)(local->tm_year - 80) << 25 | (uint32_t)(local->tm_mon + 1) << 21 |
+           (uint32_t)local->tm_mday << 16 | (uint32_t)local->tm_hour << 11 | (uint32_t)local->tm_min << 5 |
+           (uint32_t)local->tm_sec >> 1;
+}
+
+static uint32_t from_dos_time(uint32_t dos) {
+    struct tm local = {0};
+
+    if (dos <= ZIP_NO_DATE)
+        return 0;
+    local.tm_year = (int)(dos >> 25) + 80;
+    local.tm_mon = (int)(dos >> 21 & 15) - 1;
+    local.tm_mday = (int)(dos >> 16 & 31);
+    local.tm_hour = (int)(dos >> 11 & 31);
+    local.tm_min = (int)(dos >> 5 & 63);
+    local.tm_sec = (int)(dos & 31) * 2;
+    local.tm_isdst = -1;
+    int64_t seconds = (int64_t)mktime(&local);
+    return seconds > 0 && seconds <= UINT32_MAX ? (uint32_t)seconds : 0;
+}
+
+static int is_utf8(const char *text) {
+    const uint8_t *next = (const uint8_t *)text;
+
+    while (*next) {
+        int more = *next < 0x80 ? 0 : *next >> 5 == 6 ? 1 : *next >> 4 == 14 ? 2 : *next >> 3 == 30 ? 3 : -1;
+        if (more < 0)
+            return 0;
+        for (next++; more > 0; more--)
+            if (*next++ >> 6 != 2)
+                return 0;
+    }
+    return 1;
+}
+
+/* Write the local header, or the one in the central directory, and return its length */
+static size_t write_zip_entry(FILE *fout, const pz_header *header, const pz_totals *totals, int central) {
+    size_t name_size = strlen(header->name);
+    size_t comment_size = central && header->comment ? strlen(header->comment) : 0;
+    /* The lengths are not known yet when the local header is written */
+    int zip64 = !central || totals->in >= UINT32_MAX || totals->out >= UINT32_MAX;
+    size_t extra_size = (zip64 ? 20 : 0) + (header->mtime ? 9 : 0);
+    /* Some programs reject the whole file if this is wrong */
+    int utf8 = is_utf8(header->name) && (header->comment == NULL || is_utf8(header->comment));
+
+    pz_put_le(fout, central ? PZ_ZIP_CENTRAL : PZ_ZIP_LOCAL, 4);
+    if (central)
+        pz_put_le(fout, 0xff00 | ZIP_VERSION, 2); /* made by a system without file attributes */
+    pz_put_le(fout, ZIP_VERSION, 2);
+    pz_put_le(fout, ZIP_DESCRIPTOR | (utf8 ? ZIP_UTF8 : 0), 2);
+    pz_put_le(fout, Z_DEFLATED, 2);
+    pz_put_le(fout, to_dos_time(header->mtime), 4);
+    pz_put_le(fout, totals->check, 4);
+    pz_put_le(fout, zip64 ? UINT32_MAX : totals->in, 4);
+    pz_put_le(fout, zip64 ? UINT32_MAX : totals->out, 4);
+    pz_put_le(fout, name_size, 2);
+    pz_put_le(fout, extra_size, 2);
+    if (central) {
+        pz_put_le(fout, comment_size, 2);
+        pz_put_le(fout, 0, 8); /* disk number and attributes */
+        pz_put_le(fout, 0, 4); /* offset of the local header */
+    }
+    fwrite(header->name, 1, name_size, fout);
+    if (zip64) {
+        pz_put_le(fout, ZIP64_ID, 2);
+        pz_put_le(fout, 16, 2);
+        pz_put_le(fout, totals->out, 8);
+        pz_put_le(fout, totals->in, 8);
+    }
+    if (header->mtime) {
+        pz_put_le(fout, ZIP_TIME_ID, 2);
+        pz_put_le(fout, 5, 2);
+        fputc(1, fout); /* only the modification time */
+        pz_put_le(fout, header->mtime, 4);
+    }
+    if (comment_size)
+        fwrite(header->comment, 1, comment_size, fout);
+    return (central ? 46 : ZIP_LOCAL_SIZE) + name_size + extra_size + comment_size;
+}
+
+static void write_zip_trailer(FILE *fout, const pz_header *header, size_t header_size, const pz_totals *totals) {
+    uint64_t central = header_size + totals->in + 24; /* offset of the central directory */
+
+    pz_put_le(fout, PZ_ZIP_DESCRIPTOR, 4);
+    pz_put_le(fout, totals->check, 4);
+    pz_put_le(fout, totals->in, 8);
+    pz_put_le(fout, totals->out, 8);
+
+    uint64_t central_size = write_zip_entry(fout, header, totals, 1);
+    int large = central >= UINT32_MAX;
+    if (large) {
+        pz_put_le(fout, 0x06064b50, 4); /* 64-bit end of central directory */
+        pz_put_le(fout, 44, 8);
+        pz_put_le(fout, ZIP_VERSION, 2);
+        pz_put_le(fout, ZIP_VERSION, 2);
+        pz_put_le(fout, 0, 8); /* disk numbers */
+        pz_put_le(fout, 1, 8); /* entries on this disk, and in total */
+        pz_put_le(fout, 1, 8);
+        pz_put_le(fout, central_size, 8);
+        pz_put_le(fout, central, 8);
+        pz_put_le(fout, 0x07064b50, 4); /* its locator */
+        pz_put_le(fout, 0, 4);
+        pz_put_le(fout, central + central_size, 8);
+        pz_put_le(fout, 1, 4);
+    }
+    pz_put_le(fout, 0x06054b50, 4); /* end of central directory */
+    pz_put_le(fout, 0, 4);
+    pz_put_le(fout, large ? UINT16_MAX : 1, 2);
+    pz_put_le(fout, large ? UINT16_MAX : 1, 2);
+    pz_put_le(fout, large ? UINT32_MAX : central_size, 4);
+    pz_put_le(fout, large ? UINT32_MAX : central, 4);
+    pz_put_le(fout, 0, 2);
+}
+
+static void read_extra(const uint8_t *next, const uint8_t *end, pz_header *header) {
+    while (end - next >= 4) {
+        uint32_t id = pz_get_le(next, 2);
+        uint32_t len = pz_get_le(next + 2, 2);
+        const uint8_t *data = next + 4;
+        if (len > (size_t)(end - data))
+            return;
+        next = data + len;
+        if (header->format == PZ_GZIP) {
+            if (id == BLOCKS_ID && len == 9 && data[0] == 1) {
+                header->first_block = pz_get_le(data + 1, 4);
+                header->block_size = pz_get_le(data + 5, 4);
+            }
+        } else if (id == ZIP64_ID) {
+            header->zip64 = 1;
+            /* Only has the lengths that do not fit in the header */
+            if (header->stored.out == UINT32_MAX && next - data >= 8) {
+                header->stored.out = pz_get_le(data, 4);
+                data += 8;
+            }
+            if (header->stored.in == UINT32_MAX && next - data >= 8)
+                header->stored.in = pz_get_le(data, 4);
+        } else if (id == ZIP_TIME_ID && len >= 5 && (data[0] & 1))
+            header->mtime = pz_get_le(data + 1, 4);
+    }
+}
+
+static int read_zip_header(const uint8_t *buf, size_t len, pz_header *header) {
+    if (len < ZIP_LOCAL_SIZE)
+        return -1;
+    uint32_t flags = pz_get_le(buf + 6, 2);
+    size_t extra_size = pz_get_le(buf + 28, 2);
+    header->name_len = pz_get_le(buf + 26, 2);
+    header->size = ZIP_LOCAL_SIZE + header->name_len + extra_size;
+    if ((flags & ZIP_UNKNOWN) || header->size > len)
+        return -1;
+    header->format = PZ_ZIP;
+    header->has_descriptor = (flags & ZIP_DESCRIPTOR) != 0;
+    header->method = (flags & ZIP_ENCRYPTED) || buf[9] ? 256 : buf[8];
+    header->mtime = from_dos_time(pz_get_le(buf + 10, 4));
+    header->stored.check = pz_get_le(buf + 14, 4);
+    header->stored.in = pz_get_le(buf + 18, 4);
+    header->stored.out = pz_get_le(buf + 22, 4);
+    header->name = (const char *)buf + ZIP_LOCAL_SIZE;
+    read_extra(buf + ZIP_LOCAL_SIZE + header->name_len, buf + header->size, header);
+    return 0;
+}
+
+/* ===========================================================================
+ * Gzip and zlib
+ */
+
+uint32_t pz_checksum(pz_format format, const uint8_t *data, size_t len) {
+    return format == PZ_ZLIB ? zng_adler32_z(1, data, len) : zng_crc32_z(0, data, len);
+}
+
+uint32_t pz_checksum_combine(pz_format format, uint32_t first, uint32_t second, uint64_t second_len) {
+    return format == PZ_ZLIB ? zng_adler32_combine(first, second, (z_off64_t)second_len)
+                             : zng_crc32_combine(first, second, (z_off64_t)second_len);
+}
+
+/* zlib stores its checksum in big-endian order */
+static uint32_t swap(uint32_t value) {
+    return value << 24 | (value & 0xff00) << 8 | (value >> 8 & 0xff00) | value >> 24;
+}
+
+uint32_t pz_get_check(pz_format format, const uint8_t *src) {
+    uint32_t check = pz_get_le(src, 4);
+    return format == PZ_ZLIB ? swap(check) : check;
+}
+
 size_t pz_write_header(FILE *fout, const pz_header *header, int32_t level) {
+    if (header->format == PZ_ZIP)
+        return write_zip_entry(fout, header, &(pz_totals){0}, 0);
+    if (header->format == PZ_ZLIB) {
+        /* The second byte has the level and check bits */
+        pz_put_le(fout, level < 2 ? 0x0178 : level < 6 ? 0x5e78 : level == 6 ? 0x9c78 : 0xda78, 2);
+        return 2;
+    }
     size_t name_size = header->name ? strlen(header->name) + 1 : 0;
     size_t comment_size = header->comment ? strlen(header->comment) + 1 : 0;
 
@@ -58,6 +274,47 @@ size_t pz_write_header(FILE *fout, const pz_header *header, int32_t level) {
     if (header->comment)
         fwrite(header->comment, 1, comment_size, fout);
     return 10 + (header->block_size ? 15 : 0) + name_size + comment_size;
+}
+
+void pz_write_trailer(FILE *fout, const pz_header *header, size_t header_size, const pz_totals *totals) {
+    if (header->format == PZ_ZIP)
+        write_zip_trailer(fout, header, header_size, totals);
+    else if (header->format == PZ_ZLIB)
+        pz_put_le(fout, swap(totals->check), 4);
+    else {
+        pz_put_le(fout, totals->check, 4);
+        pz_put_le(fout, totals->out, 4);
+    }
+}
+
+const uint8_t *pz_find_marker(const uint8_t *data, size_t len, size_t marker_size) {
+    static const uint8_t marker[PZ_MARKER_SIZE] = {0, 0, 0xff, 0xff, 0, 0, 0, 0xff, 0xff};
+
+    /* Compares the last byte first, so that most steps skip the length of the marker */
+    for (size_t i = marker_size - 1; i < len;) {
+        if (data[i] == 0xff) {
+            if (memcmp(data + i + 1 - marker_size, marker + PZ_MARKER_SIZE - marker_size, marker_size) == 0)
+                return data + i + 1;
+            i++;
+        } else
+            i += data[i] == 0 ? 2 : marker_size;
+    }
+    return NULL;
+}
+
+int pz_add_to_index(pz_index *index, uint64_t compressed, uint64_t original) {
+    if (index->num_blocks == index->max_blocks) {
+        size_t max_blocks = index->max_blocks ? 2 * index->max_blocks : 256;
+        uint64_t *offsets = realloc(index->offsets, 2 * max_blocks * sizeof(*offsets));
+        if (offsets == NULL)
+            return -1;
+        index->offsets = offsets;
+        index->max_blocks = max_blocks;
+    }
+    index->offsets[2 * index->num_blocks] = compressed;
+    index->offsets[2 * index->num_blocks + 1] = original;
+    index->num_blocks++;
+    return 0;
 }
 
 void pz_write_index(FILE *fout, const pz_index *index) {
@@ -87,26 +344,28 @@ static const char *get_string(const uint8_t **next, const uint8_t *end) {
     return (const char *)text;
 }
 
-static void read_extra(const uint8_t *next, const uint8_t *end, pz_header *header) {
-    while (end - next >= 4) {
-        uint32_t len = pz_get_le(next + 2, 2);
-        const uint8_t *data = next + 4;
-        if (len > (size_t)(end - data))
-            return;
-        if (next[0] == 'P' && next[1] == 'Z' && len == 9 && data[0] == 1) {
-            header->block_size = pz_get_le(data + 5, 4);
-        }
-        next = data + len;
-    }
-}
-
 int pz_read_header(const uint8_t *buf, size_t len, pz_header *header) {
     const uint8_t *next = buf + 10;
     const uint8_t *end = buf + len;
 
     memset(header, 0, sizeof(*header));
+    if (len >= 4 && pz_get_le(buf, 4) == PZ_ZIP_LOCAL)
+        return read_zip_header(buf, len, header);
+    /* zlib without a preset dictionary */
+    if (len >= 2 && (buf[0] & 0x8f) == 8 && !(buf[1] & 0x20) && (buf[0] << 8 | buf[1]) % 31 == 0) {
+        header->format = PZ_ZLIB;
+        header->method = Z_DEFLATED;
+        header->size = 2;
+        return 0;
+    }
+    if (len >= 3 && buf[0] == 0x1f && buf[1] == 0x9d) {
+        header->format = PZ_LZW;
+        header->size = 3;
+        return 0;
+    }
     if (len < 10 || buf[0] != 0x1f || buf[1] != 0x8b || buf[2] != 8 || (buf[3] & FLAG_RESERVED))
         return -1;
+    header->method = Z_DEFLATED;
     header->mtime = pz_get_le(buf + 4, 4);
     if (buf[3] & FLAG_EXTRA) {
         if (end - next < 2)
@@ -118,8 +377,11 @@ int pz_read_header(const uint8_t *buf, size_t len, pz_header *header) {
         read_extra(next, next + extra_len, header);
         next += extra_len;
     }
-    if ((buf[3] & FLAG_NAME) && (header->name = get_string(&next, end)) == NULL)
-        return -1;
+    if (buf[3] & FLAG_NAME) {
+        if ((header->name = get_string(&next, end)) == NULL)
+            return -1;
+        header->name_len = strlen(header->name);
+    }
     if ((buf[3] & FLAG_COMMENT) && (header->comment = get_string(&next, end)) == NULL)
         return -1;
     if (buf[3] & FLAG_HCRC) {

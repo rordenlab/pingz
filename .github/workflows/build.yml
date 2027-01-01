@@ -30,7 +30,7 @@ jobs:
         if: matrix.generator
         run: choco install ninja --no-progress
       - name: Configure
-        run: cmake -S . -B build ${{ matrix.generator }} -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=${{ matrix.cc }}" "-DCMAKE_C_FLAGS=${{ matrix.flags }}"
+        run: cmake -S . -B build ${{ matrix.generator }} -DCMAKE_BUILD_TYPE=Release -DPINGZ_LIBRARY=STATIC "-DCMAKE_C_COMPILER=${{ matrix.cc }}" "-DCMAKE_C_FLAGS=${{ matrix.flags }}"
       - name: Build
         run: cmake --build build --config Release --parallel 4
       - name: Test

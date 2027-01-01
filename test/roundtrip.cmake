@@ -2,6 +2,9 @@
 
 file(REMOVE_RECURSE ${WORK})
 file(MAKE_DIRECTORY ${WORK})
+cmake_minimum_required(VERSION 3.18)
+unset(ENV{GZIP}) # default options for the tools
+unset(ENV{PIGZ})
 find_program(GZIP gzip)
 find_program(PIGZ pigz)
 
@@ -9,7 +12,9 @@ find_program(PIGZ pigz)
 function(run expect input output)
     execute_process(COMMAND ${ARGN} INPUT_FILE ${WORK}/${input} OUTPUT_FILE ${WORK}/${output}
         RESULT_VARIABLE result ERROR_VARIABLE errors)
-    if((expect STREQUAL "ok" AND NOT result EQUAL 0) OR (expect STREQUAL "fail" AND result EQUAL 0))
+    # After a crash, the result is text
+    if((expect STREQUAL "ok" AND NOT result EQUAL 0) OR (expect STREQUAL "fail" AND NOT result MATCHES "^[1-9]")
+       OR errors MATCHES "AddressSanitizer|runtime error")
         message(SEND_ERROR "expected ${expect}, got ${result}: ${ARGN} < ${input}\n${errors}")
     endif()
 endfunction()
@@ -44,14 +49,17 @@ foreach(name empty byte blocks)
         run(ok ${name}.gz ${name}.out ${PINGZ} -d)
         same(${name} ${name}.out)
         foreach(tool ${GZIP} ${PIGZ})
+            if(NOT tool)
+                continue()
+            endif()
             run(ok ${name}.gz ${name}.out ${tool} -dc)
             same(${name} ${name}.out)
         endforeach()
     endforeach()
 endforeach()
 
-# Output must not depend on the number of threads
-foreach(mode "" --no-index)
+# Output must not depend on the number of threads. With -R, blocks can only be cut short if they are over 32K.
+foreach(mode "" --no-index "-R;--no-index;-b;64")
     set(options -b 32 ${mode})
     run(ok blocks serial.gz ${PINGZ} ${options} -p 1)
     run(ok serial.gz blocks.out ${PINGZ} -d -p 8)
@@ -84,7 +92,22 @@ run(ok members.gz members.out ${PINGZ} -d)
 file(WRITE ${WORK}/members "x${text}x")
 same(members members.out)
 
+# Another program must be able to read zip files
+run(ok blocks blocks.zip ${PINGZ} --zip -b 32 -p 4 --alias zipped)
+execute_process(COMMAND ${CMAKE_COMMAND} -E tar xf blocks.zip WORKING_DIRECTORY ${WORK})
+same(blocks zipped)
+run(ok blocks.zip blocks.out ${PINGZ} -d -p 4)
+same(blocks blocks.out)
+
+# Both threads and a single thread must agree on the checksum of zlib files
+run(ok blocks blocks.zz ${PINGZ} --zlib -b 32 -p 4)
+foreach(threads 1 4)
+    run(ok blocks.zz blocks.out ${PINGZ} -d -p ${threads})
+    same(blocks blocks.out)
+endforeach()
+
 # A second member with a damaged header is an error and not trailing junk
 execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/byte.gz ${CMAKE_CURRENT_LIST_DIR}/damaged.gz
     OUTPUT_FILE ${WORK}/members.gz)
 run(fail members.gz out ${PINGZ} -d)
+run(fail members.gz out ${PINGZ} -dcf)

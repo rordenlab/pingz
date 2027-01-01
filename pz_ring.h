@@ -8,7 +8,8 @@
 
 #include "pz_port.h"
 
-/* Jobs are numbered from 0. The caller keeps an array of size jobs, and job n uses element n % size. */
+/* Jobs are numbered from 0. At most size of them are in use at once, so the caller can keep job n in
+ * element n % size of an array. */
 typedef struct pz_ring_s {
     pz_mutex mutex;         /* protects everything below */
     pz_cond can_read;
@@ -44,8 +45,8 @@ void pz_ring_finish(pz_ring *ring);
 int pz_ring_start(pz_ring *ring, uint64_t *number);
 void pz_ring_done(pz_ring *ring, uint64_t number);
 
-/* Pass data from each job to the next, in order. Returns 0 if a job has no
- * data yet: with wait, only if the ring has failed. */
+/* Pass data from each job to the next, in order. pz_ring_wait_link returns 0 if the data for a job is not
+ * there: with wait, only if the ring has failed. */
 void pz_ring_link(pz_ring *ring);
 int pz_ring_wait_link(pz_ring *ring, uint64_t number, int wait);
 
