@@ -70,7 +70,7 @@ image = indexed_gzip.IndexedGzipFile("scan.nii.gz", index_file="scan.nii.gzidx")
 
 ## Library
 
-`cmake -B build -DPINGZ_LIBRARY=STATIC` (or `SHARED`) also builds `libpingz`, for C and C++. On Linux, `SHARED` builds a private zlib-ng from the pinned source or from `ZLIBNG_DIR`, so programs can use their own zlib-ng alongside it. With CMake, use `add_subdirectory` and link with the target `libpingz`. Otherwise, a static `libpingz` must be linked with zlib-ng too (`-lpingz -lz-ng`); if CMake downloaded that, it is in `build/_deps/zlib-ng-build`. This reads five volumes from the middle of a 4D image:
+`cmake -B build -DPINGZ_LIBRARY=STATIC` (or `SHARED`) also builds `libpingz`, for C and C++. With CMake, use `add_subdirectory` and link with the target `libpingz`. On Linux, `SHARED` builds a private zlib-ng from the pinned source or from `ZLIBNG_DIR`, so programs can use their own zlib-ng alongside it. Other builds reuse a parent project's `zlib-ng::zlib` target when available. In that case, leave `ZLIBNG_DIR` empty and configure the parent to provide zlib-ng 2.4 or later with `ZLIB_COMPAT=OFF`. Without CMake, a static `libpingz` must be linked with zlib-ng too (`-lpingz -lz-ng`); if CMake downloaded that, it is in `build/_deps/zlib-ng-build`. This reads five volumes from the middle of a 4D image:
 
 ```c
 #include <pingz.h>

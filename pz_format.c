@@ -18,6 +18,10 @@
 
 #include "pz.h"
 
+#if ZLIBNG_VERNUM < 0x02040000L /* a parent project can provide any version */
+#  error "pingz needs zlib-ng 2.4 or later"
+#endif
+
 #define FLAG_HCRC 2
 #define FLAG_EXTRA 4
 #define FLAG_NAME 8
