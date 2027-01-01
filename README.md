@@ -177,16 +177,6 @@ BGZF, also from the Silesia corpus:
 | Compress at level 6 | 0.12 s, 71.8 MB | 0.15 s, 69.9 MB | 0.12 s, 71.8 MB |
 | Decompress a file from `pingz` | 0.02 s | 0.03 s | 0.04 s |
 
-On Linux, with 16 threads on a shared cloud server (AMD EPYC Milan), with `pigz` 2.8 from conda-forge. The last row was measured before `pingz` searched for blocks, and should be faster now:
-
-| | `pingz` | `pigz` | `rapidgzip` |
-|--------------|---------|--------|-------------|
-| Compress the corpus with `-1` | 0.09 s, 79.5 MB | 0.17 s, 77.2 MB | |
-| Compress with `-6` | 0.19 s, 69.1 MB | 0.56 s, 68.2 MB | |
-| Compress with `-9` | 0.42 s, 67.8 MB | 1.41 s, 67.7 MB | |
-| Decompress five copies, from `pingz` | 0.18 s | 3.53 s | 0.30 s |
-| Decompress five copies, from `pigz` | 0.68 s | 3.63 s | 0.39 s |
-
 To repeat the compression tests of ordinary gzip, run `python3 bench/bench.py build/pingz`. It downloads the corpus and skips tools that are not installed. Add other builds of `pigz` with `--pigz "name=/path"`.
 
 ## License
