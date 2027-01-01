@@ -62,7 +62,7 @@ static void show_help(void) {
            "  -M, --time           : store or restore the modification time\n"
            "  -n, --no-name        : do not store or restore the name or modification time\n"
            "  -N, --name           : store or restore the name and modification time\n"
-           "  -p, --processes n    : number of threads (default: all processors)\n"
+           "  -p, --processes n    : number of threads (default: all available processors)\n"
            "  -q, --quiet          : no messages, even on error\n"
            "  -r, --recursive      : process the contents of directories\n"
            "  -R, --rsyncable      : limit how far a change in the input affects the output\n"

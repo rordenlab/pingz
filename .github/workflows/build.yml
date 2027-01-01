@@ -16,7 +16,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: Linux GCC, os: ubuntu-latest, cc: gcc }
+          - { name: Linux GCC, os: ubuntu-latest, cc: gcc, library: SHARED }
           - { name: Linux Clang ASan UBSan, os: ubuntu-latest, cc: clang, flags: "-fsanitize=address,undefined -fno-sanitize-recover=all" }
           - { name: Linux Clang TSan, os: ubuntu-latest, cc: clang, flags: -fsanitize=thread }
           - { name: Linux arm64 GCC, os: ubuntu-24.04-arm, cc: gcc }
@@ -30,7 +30,7 @@ jobs:
         if: matrix.generator
         run: choco install ninja --no-progress
       - name: Configure
-        run: cmake -S . -B build ${{ matrix.generator }} -DCMAKE_BUILD_TYPE=Release -DPINGZ_LIBRARY=STATIC "-DCMAKE_C_COMPILER=${{ matrix.cc }}" "-DCMAKE_C_FLAGS=${{ matrix.flags }}"
+        run: cmake -S . -B build ${{ matrix.generator }} -DCMAKE_BUILD_TYPE=Release -DPINGZ_LIBRARY=${{ matrix.library || 'STATIC' }} "-DCMAKE_C_COMPILER=${{ matrix.cc }}" "-DCMAKE_C_FLAGS=${{ matrix.flags }}"
       - name: Build
         run: cmake --build build --config Release --parallel 4
       - name: Test

@@ -45,6 +45,12 @@
 #else
 #  include <dirent.h>
 #  include <pthread.h>
+#  ifdef __linux__
+#    include <limits.h>
+#    include <sched.h> /* the CPU_ macros need _GNU_SOURCE, see CMakeLists.txt */
+#    include <stdlib.h>
+#    include <string.h>
+#  endif
 #  include <sys/time.h>
 #  include <unistd.h>
 #  define SET_BINARY_MODE(file) ((void)(file))
@@ -97,7 +103,110 @@ typedef pthread_cond_t pz_cond;
 typedef void *pz_thread_ret;
 #define PZ_THREAD_CALL
 
-static inline int32_t pz_num_processors(void) { return (int32_t)sysconf(_SC_NPROCESSORS_ONLN); }
+#ifdef __linux__
+/* mountinfo octal-escapes spaces, tabs, newlines and backslashes in paths. */
+static inline void pz_unescape_mount_path(char *path) {
+    char *out = path;
+    for (const char *in = path; *in; in++) {
+        if (*in == '\\' && in[1] && in[2] && in[3]) {
+            *out++ = (char)((in[1] - '0') * 64 + (in[2] - '0') * 8 + (in[3] - '0'));
+            in += 3;
+        } else {
+            *out++ = *in;
+        }
+    }
+    *out = '\0';
+}
+
+static inline int32_t pz_cgroup_mount_limit(const char *mount, const char *group, int32_t count) {
+    char path[PATH_MAX];
+    size_t len = strlen(group);
+    for (;;) {
+        int size = snprintf(path, sizeof(path), "%s%.*s/cpu.max", mount, (int)len, group);
+        if (size >= 0 && (size_t)size < sizeof(path)) {
+            FILE *file = fopen(path, "r");
+            if (file != NULL) {
+                long long quota, period;
+                if (fscanf(file, "%lld %lld", &quota, &period) == 2 && quota > 0 && period > 0) {
+                    long long limit = (quota - 1) / period + 1;
+                    if (limit < count)
+                        count = (int32_t)limit;
+                }
+                fclose(file);
+            }
+        }
+        if (len == 0 || count == 1)
+            return count;
+        do {
+            len--;
+        } while (group[len] != '/');
+    }
+}
+
+/* A cgroup mount can expose the entire hierarchy or a subtree. Check the quota
+ * at each ancestor visible through a mount that covers the process's group. */
+static inline int32_t pz_cgroup_cpu_limit(FILE *groups, FILE *mounts, int32_t count) {
+    char *group_line = NULL, *mount_line = NULL;
+    size_t group_size = 0, mount_size = 0;
+    while (getline(&group_line, &group_size, groups) >= 0) {
+        if (strncmp(group_line, "0::/", 4) != 0)
+            continue;
+        char *group = group_line + 3;
+        group[strcspn(group, "\n")] = '\0';
+        if (strcmp(group, "/..") == 0 || strncmp(group, "/../", 4) == 0)
+            break; /* The process is outside its cgroup namespace root. */
+        while (count > 1 && getline(&mount_line, &mount_size, mounts) >= 0) {
+            if (strstr(mount_line, " - cgroup2 ") == NULL)
+                continue;
+            char *fields = mount_line;
+            for (int i = 0; i < 3; i++)
+                (void)strsep(&fields, " "); /* mount ID, parent ID, major:minor */
+            char *root = strsep(&fields, " ");
+            char *mount = strsep(&fields, " ");
+            if (root == NULL || mount == NULL || *root != '/' || *mount != '/')
+                continue;
+            pz_unescape_mount_path(root);
+            pz_unescape_mount_path(mount);
+            size_t len = strcmp(root, "/") == 0 ? 0 : strlen(root);
+            if (strncmp(group, root, len) == 0 && (group[len] == '/' || group[len] == '\0')) {
+                const char *relative = group + len;
+                count = pz_cgroup_mount_limit(mount, strcmp(relative, "/") == 0 ? "" : relative, count);
+            }
+        }
+        break;
+    }
+    free(mount_line);
+    free(group_line);
+    return count;
+}
+#endif
+
+/* On Linux, not all processors that are online may be used: taskset and Slurm set an affinity, and containers
+ * can have a quota of processor time. */
+static inline int32_t pz_num_processors(void) {
+    int32_t count = (int32_t)sysconf(_SC_NPROCESSORS_ONLN);
+#ifdef __linux__
+    cpu_set_t allowed;
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        int affinity_count = CPU_COUNT(&allowed);
+        if (affinity_count < count)
+            count = affinity_count;
+    }
+    if (count > 1) {
+        FILE *groups = fopen("/proc/self/cgroup", "r");
+        FILE *mounts = fopen("/proc/self/mountinfo", "r");
+        if (groups != NULL && mounts != NULL)
+            count = pz_cgroup_cpu_limit(groups, mounts, count);
+        else
+            count = pz_cgroup_mount_limit("/sys/fs/cgroup", "", count);
+        if (mounts != NULL)
+            fclose(mounts);
+        if (groups != NULL)
+            fclose(groups);
+    }
+#endif
+    return count;
+}
 static inline int pz_thread_create(pz_thread *thread, pz_thread_ret (*func)(void *), void *arg) {
     return pthread_create(thread, NULL, func, arg);
 }

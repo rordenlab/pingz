@@ -1,6 +1,6 @@
 <img src="logo.svg" alt="pingz" width="184">
 
-`pingz` (pigz + zlib-ng) compresses and decompresses gzip files, zip files with one entry, and zlib files, using all processor cores. It also decompresses `.Z` files. It accepts all options of [pigz][pigz], and any gzip tool can read its `.gz` files.
+`pingz` (pigz + zlib-ng) compresses and decompresses gzip files, zip files with one entry, and zlib files, using the available processor cores. It also decompresses `.Z` files. It accepts all options of [pigz][pigz], and any gzip tool can read its `.gz` files.
 
 ## Rationale
 
@@ -9,10 +9,11 @@
 - **Random access.** `--index` writes a small index, so that [indexed_gzip][indexed_gzip] and [rapidgzip][rapidgzip] can read any part of a file without decompressing what precedes it.
 - **Genomics files.** `--bgzf` writes BGZF, the blocked gzip of [bgzip][htslib] and samtools. `pingz` also decompresses BGZF files in parallel; those with another suffix, such as `.bam`, need `-dc`.
 - **Brain images.** In [NIfTI][nifti] images over 1 MiB, blocks start at volumes or slices, so a reader with an index decompresses little more than the volume it needs.
+- **Program and library.** `pingz` is a command-line program, and also a [library](#library) for C and C++ that other projects can embed. It reads any part of a file, or compresses data from memory, without starting another program.
 
 ## Compiling
 
-You need CMake 3.20 or later and a C11 compiler. CMake uses an installed zlib-ng 2.4 or later, or else downloads 2.4.0-rc2 with Git.
+You need CMake 3.20 or later and a C11 compiler. CMake normally uses an installed zlib-ng 2.4 or later, or downloads 2.4.0-rc2 with Git.
 
 ```bash
 cmake -B build
@@ -21,7 +22,9 @@ ctest --test-dir build -C Release
 cmake --install build
 ```
 
-To use your own copy of the zlib-ng source, add `-DZLIBNG_DIR=/path/to/zlib-ng` to the first command.
+To use your own copy of the zlib-ng source, add `-DZLIBNG_DIR=/path/to/zlib-ng` to the first command. This also works without internet access, as on many cluster nodes.
+
+On Linux, use `cmake -B build-static -DCMAKE_EXE_LINKER_FLAGS=-static -DCMAKE_DISABLE_FIND_PACKAGE_zlib-ng=ON` to build a standalone executable. This builds zlib-ng from source. You can also supply the source with `-DZLIBNG_DIR`. Some distributions require a static C library package, such as `glibc-static`.
 
 `pingz` is developed on macOS, and also tested on Linux and Windows.
 
@@ -50,7 +53,7 @@ pingz -dc folder.tar.gz | tar xf -
 | `--bgzf` | New: write BGZF, in independent blocks of 64 KiB. Files are about 4% larger. Stores no name or time, and cannot be combined with `-b`, `-C`, `-R`, `-K`, `-z` or `--dependent` |
 | `--index[=file]` | New: also write an index to a separate file: `.gzidx` for `indexed_gzip` and `rapidgzip`, or with `--bgzf` a `.gzi` for `bgzip` and samtools. Cannot be combined with `--dependent`, `-K` or `-z` |
 | `-b` | Default is 1024 KiB, or 128 with `--dependent`. Blocks over 8192 KiB are decompressed by one thread. Setting it, `-R`, `--dependent` or `--bgzf` turns off the NIfTI layout |
-| `-p` | Also applies to `-d`, which uses all processors by default |
+| `-p` | Also applies to `-d`. Defaults to the available CPUs, taking CPU affinity (for example, from `taskset` or Slurm) and visible cgroup v2 CPU quotas into account on Linux |
 | `-Kc`, `-zc` | Only one file, as no program could read all of the output |
 | `-d` | Keeps a gzip file followed by `.Z` data or a damaged member, a BGZF file followed by anything else than gzip data or zeros, a zlib file followed by any data, and a zip entry followed by unexpected data. `pigz` ignores what follows and removes the file |
 | `-ltv` | Shows no zip comments, and one total for a file with several gzip members |
@@ -67,13 +70,13 @@ image = indexed_gzip.IndexedGzipFile("scan.nii.gz", index_file="scan.nii.gzidx")
 
 ## Library
 
-`cmake -B build -DPINGZ_LIBRARY=STATIC` (or `SHARED`) also builds `libpingz`, for C and C++. With CMake, use `add_subdirectory` and link with the target `libpingz`. Otherwise, a static `libpingz` must be linked with zlib-ng too (`-lpingz -lz-ng`); if CMake downloaded that, it is in `build/_deps/zlib-ng-build`. This reads five volumes from the middle of a 4D image:
+`cmake -B build -DPINGZ_LIBRARY=STATIC` (or `SHARED`) also builds `libpingz`, for C and C++. On Linux, `SHARED` builds a private zlib-ng from the pinned source or from `ZLIBNG_DIR`, so programs can use their own zlib-ng alongside it. With CMake, use `add_subdirectory` and link with the target `libpingz`. Otherwise, a static `libpingz` must be linked with zlib-ng too (`-lpingz -lz-ng`); if CMake downloaded that, it is in `build/_deps/zlib-ng-build`. This reads five volumes from the middle of a 4D image:
 
 ```c
 #include <pingz.h>
 
 pingz_file *file;
-if (pingz_open(&file, "fmri.nii.gz", 0) == PINGZ_OK) {  /* 0: use all processors */
+if (pingz_open(&file, "fmri.nii.gz", 0) == PINGZ_OK) {  /* 0: use available processors */
     pingz_read_at(file, &header, sizeof(header), 0);    /* then find volume_size */
     pingz_read_at(file, volumes, 5 * volume_size, (uint64_t)header.vox_offset + 50 * volume_size);
     pingz_close(file);
@@ -156,6 +159,16 @@ BGZF, also from the Silesia corpus:
 |--------------|---------|--------|-------------|
 | Compress at level 6 | 0.12 s, 71.8 MB | 0.15 s, 69.9 MB | 0.12 s, 71.8 MB |
 | Decompress a file from `pingz` | 0.02 s | 0.03 s | 0.04 s |
+
+On Linux, with 16 threads on a shared cloud server (AMD EPYC Milan), with `pigz` 2.8 from conda-forge:
+
+| | `pingz` | `pigz` | `rapidgzip` |
+|--------------|---------|--------|-------------|
+| Compress the corpus with `-1` | 0.09 s, 79.5 MB | 0.17 s, 77.2 MB | |
+| Compress with `-6` | 0.19 s, 69.1 MB | 0.56 s, 68.2 MB | |
+| Compress with `-9` | 0.42 s, 67.8 MB | 1.41 s, 67.7 MB | |
+| Decompress five copies, from `pingz` | 0.18 s | 3.53 s | 0.30 s |
+| Decompress five copies, from `pigz` | 0.68 s | 3.63 s | 0.39 s |
 
 To repeat the compression tests of ordinary gzip, run `python3 bench/bench.py build/pingz`. It downloads the corpus and skips tools that are not installed. Add other builds of `pigz` with `--pigz "name=/path"`.
 

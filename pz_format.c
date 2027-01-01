@@ -292,14 +292,14 @@ void pz_write_trailer(FILE *fout, const pz_header *header, size_t header_size, c
 const uint8_t *pz_find_marker(const uint8_t *data, size_t len, size_t marker_size) {
     static const uint8_t marker[PZ_MARKER_SIZE] = {0, 0, 0xff, 0xff, 0, 0, 0, 0xff, 0xff};
 
-    /* Compares the last byte first, so that most steps skip the length of the marker */
-    for (size_t i = marker_size - 1; i < len;) {
-        if (data[i] == 0xff) {
-            if (memcmp(data + i + 1 - marker_size, marker + PZ_MARKER_SIZE - marker_size, marker_size) == 0)
-                return data + i + 1;
-            i++;
-        } else
-            i += data[i] == 0 ? 2 : marker_size;
+    /* Look for the last byte first, as memchr is much faster than a loop */
+    for (size_t i = marker_size - 1; i < len; i++) {
+        const uint8_t *last = memchr(data + i, 0xff, len - i);
+        if (last == NULL)
+            break;
+        i = (size_t)(last - data);
+        if (memcmp(last + 1 - marker_size, marker + PZ_MARKER_SIZE - marker_size, marker_size) == 0)
+            return last + 1;
     }
     return NULL;
 }

@@ -27,7 +27,7 @@ extern "C" {
 
 /* Decompress a whole gzip file to memory in one pass, and verify its checksum. Sets data, to be released with
  * pingz_free, and its length. If there is more than max_len, fails without using a larger buffer than
- * that; 0 is no limit. Threads need memory too, usually a few MiB each. With threads 0, use all processors.
+ * that; 0 is no limit. Threads need memory too, usually a few MiB each. With threads 0, use available processors.
  * Files from pingz and BGZF files use several threads, and those from pigz if there are at least 4. Joined
  * gzip files are read as one; other data after them is ignored in most cases. Returns PINGZ_OK or an error. */
 PINGZ_API int pingz_read_file(const char *path, void **data, size_t *len, size_t max_len, int threads);

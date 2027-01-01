@@ -16,6 +16,17 @@
 
 static int failures;
 
+#ifdef TEST_OWN_ZLIBNG
+/* A program can have another version of zlib-ng, which a shared library must not use */
+int32_t zng_inflate(void *strm, int32_t flush);
+int32_t zng_inflate(void *strm, int32_t flush) {
+    (void)strm;
+    (void)flush;
+    fprintf(stderr, "the library used the zlib-ng of the program\n");
+    exit(1);
+}
+#endif
+
 static void expect(const char *name, int64_t got, int64_t expected) {
     if (got == expected)
         return;
