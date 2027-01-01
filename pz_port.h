@@ -69,6 +69,20 @@
 #  endif
 #endif
 
+/* Return the number of zero bits below the lowest one, of which there must be one */
+#ifdef _MSC_VER
+#  include <intrin.h>
+static inline int pz_count_zeros(uint64_t word) {
+    unsigned long index;
+    if (_BitScanForward(&index, (unsigned long)word))
+        return (int)index;
+    _BitScanForward(&index, (unsigned long)(word >> 32));
+    return (int)index + 32;
+}
+#else
+static inline int pz_count_zeros(uint64_t word) { return __builtin_ctzll(word); }
+#endif
+
 /* A thread function is declared: static pz_thread_ret PZ_THREAD_CALL name(void *arg), and returns 0.
  * pz_thread_create returns 0 on success. */
 #ifdef _WIN32

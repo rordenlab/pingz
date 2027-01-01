@@ -293,16 +293,16 @@ void pz_write_trailer(FILE *fout, const pz_header *header, size_t header_size, c
     }
 }
 
-const uint8_t *pz_find_marker(const uint8_t *data, size_t len, size_t marker_size) {
+const uint8_t *pz_find_marker(const uint8_t *data, size_t len) {
     static const uint8_t marker[PZ_MARKER_SIZE] = {0, 0, 0xff, 0xff, 0, 0, 0, 0xff, 0xff};
 
     /* Look for the last byte first, as memchr is much faster than a loop */
-    for (size_t i = marker_size - 1; i < len; i++) {
+    for (size_t i = PZ_MARKER_SIZE - 1; i < len; i++) {
         const uint8_t *last = memchr(data + i, 0xff, len - i);
         if (last == NULL)
             break;
         i = (size_t)(last - data);
-        if (memcmp(last + 1 - marker_size, marker + PZ_MARKER_SIZE - marker_size, marker_size) == 0)
+        if (memcmp(last + 1 - PZ_MARKER_SIZE, marker, PZ_MARKER_SIZE) == 0)
             return last + 1;
     }
     return NULL;

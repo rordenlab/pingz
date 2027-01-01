@@ -98,7 +98,7 @@ typedef struct pz_source_s {
     uint64_t total;         /* bytes read from file */
     pz_buffer *output;      /* if not NULL, gets what pz_inflate decompresses */
     pz_format format;       /* of the current member */
-    int no_marker;          /* the buffer has been searched for markers, see pz_inflate.c */
+    int no_marker;          /* threads are of no use for what is in the buffer, see pz_inflate.c */
     int bgzf;               /* the last member was BGZF */
     struct pz_inflater_s *inflater; /* if not NULL, its threads read the file */
 } pz_source;
@@ -114,8 +114,8 @@ void pz_put_le(FILE *fout, uint64_t value, int bytes);
 uint32_t pz_get_le(const uint8_t *src, int bytes);
 /* Return whether data after the last member is not just padding with zeros */
 int pz_has_data(const uint8_t *data, size_t len);
-/* Return the end of the first marker, or NULL. With marker_size 4, also finds blocks that need earlier data. */
-const uint8_t *pz_find_marker(const uint8_t *data, size_t len, size_t marker_size);
+/* Return the end of the first marker, or NULL */
+const uint8_t *pz_find_marker(const uint8_t *data, size_t len);
 /* Returns 0, or -1 if out of memory */
 int pz_add_to_index(pz_index *index, uint64_t compressed, uint64_t original);
 /* Write a .gzidx file, as read by indexed_gzip and rapidgzip. The caller checks ferror. */

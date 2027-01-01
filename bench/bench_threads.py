@@ -3,8 +3,9 @@
 
     bench_threads.py ["Apple M4 Pro"]    the argument names the machine in the plots
 
-Writes encode.png (Silesia corpus, level 6), decode-indexed.png (that corpus compressed by pingz) and
-decode-bgzip.png (compressed by pingz --bgzf) to this folder. Times are the median of 5 runs that read a cached file and write to the null device.
+Writes encode.png (Silesia corpus, level 6), decode-indexed.png (that corpus compressed by pingz),
+decode-bgzip.png (compressed by pingz --bgzf) and decode.png (compressed by the installed gzip, so
+without independent blocks or an index) to this folder. Times are the median of 5 runs that read a cached file and write to the null device.
 
 The file name of a program selects its arguments in TOOLS, so new programs must be added there.
 pgzip and indexed_gzip are libraries, and need a small program that accepts these arguments.
@@ -126,10 +127,11 @@ def main():
     plot(results, "Compression at level 6 (compressed size in brackets)", labels, note, os.path.join(FOLDER, "encode.png"))
 
     compressed = os.path.join(CACHE, "bench_threads.tmp")
-    for option, kind, plot_name in (("--independent", "an indexed gzip", "decode-indexed.png"),
-                                    ("--bgzf", "a BGZF", "decode-bgzip.png")):
+    for command, kind, plot_name in (([tools["pingz"], "-6", "--independent"], "an indexed gzip", "decode-indexed.png"),
+                                     ([tools["pingz"], "-6", "--bgzf"], "a BGZF", "decode-bgzip.png"),
+                                     (["gzip", "-6"], "an ordinary gzip", "decode.png")):
         with open(compressed, "wb") as file:
-            run([tools["pingz"], "-6", option], data, file)
+            run(command, data, file)
         results = benchmark(tools, True, compressed, original)
         plot(results, "Decompression of %s file" % kind, {name: name for name in results}, note,
              os.path.join(FOLDER, plot_name))

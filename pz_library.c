@@ -213,7 +213,7 @@ static int scan_markers(pingz_file *file, uint32_t stored_len) {
             return err;
         const uint8_t *end = strm->next_in + strm->avail_in;
         for (;;) {
-            const uint8_t *next = pz_find_marker(strm->next_in, (size_t)(end - strm->next_in), PZ_MARKER_SIZE);
+            const uint8_t *next = pz_find_marker(strm->next_in, (size_t)(end - strm->next_in));
             size_t len = (size_t)((next != NULL ? next : end) - strm->next_in);
             uint64_t start = index->offsets[2 * index->num_blocks - 1];
             if (has_next_member(strm->next_in, len, (uint32_t)start, file->block_size)) {

@@ -70,12 +70,21 @@ foreach(mode "" --dependent "-R;--dependent;-b;64")
     endforeach()
 endforeach()
 
-# Blocks that refer to all parts of the block before them, which threads decompress without knowing it
+# Without independent blocks, threads search for the start of a deflate block and decompress without knowing what it
+# refers to. The second member is stored and contains blocks that must not be used.
 string(RANDOM LENGTH 600000 RANDOM_SEED 3 ALPHABET "abcd" letters)
+string(REPEAT "${letters}" 8 letters)
 file(WRITE ${WORK}/letters "${letters}")
-run(ok letters letters.gz ${PINGZ} --dependent)
-run(ok letters.gz letters.out ${PINGZ} -d -p 8)
-same(letters letters.out)
+run(ok letters letters.gz ${PINGZ} --dependent -b 8192)
+run(ok letters.gz stored.gz ${PINGZ} -0 --dependent)
+execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/letters.gz ${WORK}/stored.gz ${WORK}/letters.gz
+    OUTPUT_FILE ${WORK}/members.gz)
+execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/letters ${WORK}/letters.gz ${WORK}/letters
+    OUTPUT_FILE ${WORK}/members)
+foreach(threads 3 8)
+    run(ok members.gz members.out ${PINGZ} -d -p ${threads})
+    same(members members.out)
+endforeach()
 
 # Stored data that contains markers must not be cut there
 run(ok blocks marked.gz ${PINGZ} -b 32)

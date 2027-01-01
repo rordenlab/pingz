@@ -18,7 +18,7 @@ Parallel gzip in C11 on the native zlib-ng API (`zng_*`). See README.md for usag
 ## Rules
 
 - Output must not depend on `-p`, or on how a pipe splits the input.
-- Markers (`00 00 FF FF`) can occur in any data. Never accept a segment without a good link.
+- Markers (`00 00 FF FF`) and what looks like a deflate block can occur in any data. Never accept a segment without a good link.
 - Never use `zng_deflateSetDictionary` on a stream after a reset; see `compress_job`.
 - Options follow pigz, and so does success or failure, except where pigz loses data or hangs. List different options in README.md.
 - Remove an input only after its output has been closed without error.

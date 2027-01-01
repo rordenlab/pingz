@@ -27,9 +27,10 @@ extern "C" {
 
 /* Decompress a whole gzip file to memory in one pass, and verify its checksum. Sets data, to be released with
  * pingz_free, and its length. If there is more than max_len, fails without using a larger buffer than
- * that; 0 is no limit. Threads need memory too, usually a few MiB each. With threads 0, use available processors.
- * Files from pingz and BGZF files use several threads, and those from pigz if there are at least 4. Joined
- * gzip files are read as one; other data after them is ignored in most cases. Returns PINGZ_OK or an error. */
+ * that; 0 is no limit. Threads need memory too: a few MiB each, or up to about 25 in files without independent
+ * blocks. With threads 0, use available processors. Files with independent blocks and BGZF files use several
+ * threads, and almost all others if there are at least 3. Joined gzip files are read as one; other data after
+ * them is ignored in most cases. Returns PINGZ_OK or an error. */
 PINGZ_API int pingz_read_file(const char *path, void **data, size_t *len, size_t max_len, int threads);
 PINGZ_API void pingz_free(void *data);
 
@@ -46,8 +47,8 @@ PINGZ_API int pingz_open(pingz_file **file, const char *path, int threads);
  * that pingz --index wrote to <path>idx, or else by reading the whole compressed file. The checksum is not
  * verified. Each call decompresses again, so read large parts.
  *
- * Any other file is decompressed in order, from the start if offset is before the end of the previous
- * call. */
+ * Any other file is decompressed in order by one thread, from the start if offset is before the end of the
+ * previous call. */
 PINGZ_API int64_t pingz_read_at(pingz_file *file, void *buf, size_t len, uint64_t offset);
 PINGZ_API void pingz_close(pingz_file *file);
 
