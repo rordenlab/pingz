@@ -91,15 +91,17 @@ static void put_le(FILE *out, uint32_t value, int bytes) {
         fputc((int)(value & 0xff), out);
 }
 
-/* Write a gzip member that is not compressed, with the field of MiGz, which has the size of the deflate data, or
- * of BGZF. error is added to the size. */
-static void write_member(FILE *out, const uint8_t *data, size_t len, int migz, uint32_t error) {
+/* Fields with the size: of the member - 1, of the deflate data, or of the member */
+typedef enum { BGZF, MIGZ, PGZIP } size_field;
+
+/* Write a gzip member that is not compressed, with its size. error is added to that. */
+static void write_member(FILE *out, const uint8_t *data, size_t len, size_field field, uint32_t error) {
     uint32_t size = (uint32_t)(len + 5 * (len / 65535 + 1)) + error;
     uint32_t crc = 0xffffffff;
 
     fwrite("\x1f\x8b\10\4\0\0\0\0\0\xff", 1, 10, out);
-    fwrite(migz ? "\10\0MZ\4" : "\6\0BC\2", 1, 6, out);
-    put_le(out, migz ? size : size + 25, migz ? 4 : 2);
+    fwrite(field == BGZF ? "\6\0BC\2" : field == MIGZ ? "\10\0MZ\4" : "\10\0IG\4", 1, 6, out);
+    put_le(out, field == BGZF ? size + 25 : field == MIGZ ? size : size + 28, field == BGZF ? 2 : 4);
     for (size_t i = 0; i < len; i++) {
         crc ^= data[i];
         for (int bit = 0; bit < 8; bit++)
@@ -119,9 +121,9 @@ static void write_member(FILE *out, const uint8_t *data, size_t len, int migz, u
 /* Write BGZF members, and the empty one that ends a file */
 static void write_bgzf(FILE *out, const uint8_t *data, size_t size) {
     for (; size > 65280; data += 65280, size -= 65280)
-        write_member(out, data, 65280, 0, 0);
-    write_member(out, data, size, 0, 0);
-    write_member(out, data, 0, 0, 0);
+        write_member(out, data, 65280, BGZF, 0);
+    write_member(out, data, size, BGZF, 0);
+    write_member(out, data, 0, BGZF, 0);
 }
 
 int main(void) {
@@ -182,27 +184,31 @@ int main(void) {
     fclose(out);
     check("BGZF and another", path, data, 2 * SIZE);
 
-    /* Members of MiGz can be larger than the buffers. After a wrong size, other threads get what was read. */
-    out = fopen(path, "wb");
-    write_member(out, data, 3000000, 1, 0);
-    write_member(out, data + 3000000, 1000, 1, 0);
-    write_member(out, data + 3001000, 3000000, 1, 1);
-    write_member(out, data + 6001000, SIZE - 6001000, 1, 0);
-    fclose(out);
-    check("MiGz", path, data, SIZE);
-    out = fopen(path, "ab");
-    for (int i = 0; i < 300000; i++) /* padding, longer than the buffer */
-        fputc(0, out);
-    fputc(1, out);
-    fclose(out);
+    /* Other members can be larger than the buffers. After a wrong size, other threads get what was read. */
+    pingz_file *file;
     void *all;
     size_t all_len;
-    expect("MiGz, zeros and another byte", pingz_read_file(path, &all, &all_len, 0, 4), PINGZ_DATA_ERROR);
-    pingz_file *file;
     uint8_t byte;
-    expect("open MiGz", pingz_open(&file, path, 4), PINGZ_OK);
-    expect("end of MiGz", pingz_read_at(file, &byte, 1, SIZE), PINGZ_DATA_ERROR);
-    pingz_close(file);
+    for (size_field field = MIGZ; field <= PGZIP; field++) {
+        const char *name = field == MIGZ ? "MiGz" : "pgzip";
+        out = fopen(path, "wb");
+        write_member(out, data, 3000000, field, 0);
+        write_member(out, data + 3000000, 1000, field, 0);
+        write_member(out, data + 3001000, 3000000, field, 1);
+        write_member(out, data + 6001000, SIZE - 6001000, field, 0);
+        fclose(out);
+        check(name, path, data, SIZE);
+        /* Other data after a member with a size is an error, also after padding longer than the buffer */
+        out = fopen(path, "ab");
+        for (int i = 0; i < 300000; i++)
+            fputc(0, out);
+        fputc(1, out);
+        fclose(out);
+        expect(name, pingz_read_file(path, &all, &all_len, 0, 4), PINGZ_DATA_ERROR);
+        expect(name, pingz_open(&file, path, 4), PINGZ_OK);
+        expect(name, pingz_read_at(file, &byte, 1, SIZE), PINGZ_DATA_ERROR);
+        pingz_close(file);
+    }
 
     /* Damage in a volume that is not read does not matter */
     packed[len / 2] ^= 1;

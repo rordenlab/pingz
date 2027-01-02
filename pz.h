@@ -41,8 +41,7 @@ typedef struct pz_header_s {
     uint32_t mtime;         /* 0 if unknown */
     uint32_t first_block;   /* uncompressed block lengths, 0 if not described */
     uint32_t block_size;
-    uint32_t member_size;   /* of a BGZF member, or 0. Only set by reading. */
-    uint32_t data_size;     /* of the deflate data of a MiGz or mgzip member, or 0. Only set by reading. */
+    uint32_t member_size;   /* if an extra field has it, or 0. Only set by reading. */
     pz_format format;
     int method;             /* only set by reading: 8 is deflate, 256 is encrypted or above 255 */
     /* Only set by reading a zip header */
@@ -164,8 +163,8 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
  * or -1 after an error. */
 int pz_write_output(const pz_source *src, pz_totals *totals, FILE *fout, const uint8_t *data, size_t len,
                     uint32_t check);
-/* Decompress BGZF, MiGz and mgzip members with threads, up to the first whose size is wrong or too large, and add
- * to totals. Returns 0, or -1 after an error. */
+/* Decompress BGZF, MiGz, mgzip and pgzip members with threads, up to the first whose size is wrong or too large,
+ * and add to totals. Returns 0, or -1 after an error. */
 int pz_inflate_sized(pz_source *src, FILE *fout, int32_t threads, pz_totals *totals);
 /* Compress data to BGZF members, using a raw deflate stream. out needs PZ_BGZF_SIZE bytes for each. Returns
  * their size. */

@@ -1,4 +1,4 @@
-/* pz_bgzf.c -- BGZF, the blocked gzip files of genomics tools such as bgzip, and reading MiGz and mgzip
+/* pz_bgzf.c -- BGZF, the blocked gzip files of genomics tools such as bgzip, and reading MiGz, mgzip and pgzip
  * Copyright (C) 2026 pingz contributors
  * For conditions of distribution and use, see copyright notice in LICENSE.md
  */
@@ -13,6 +13,10 @@
  * MiGz and mgzip have a similar field with the size of the deflate data, for members of any size:
  *
  *     'M' 'Z'  4 (uint16)  size (uint32)
+ *
+ * pgzip for Python has that of the whole member instead:
+ *
+ *     'I' 'G'  4 (uint16)  size (uint32)
  */
 
 #include <stdlib.h>
@@ -113,7 +117,7 @@ static size_t find_member(pz_source *src, size_t *out_len) {
 
     if (pz_fill(src, PZ_BGZF_SIZE + 2) || pz_read_header(src->next, src->avail, &header) != 0)
         return 0;
-    size_t size = header.data_size ? header.size + header.data_size + TRAILER_SIZE : header.member_size;
+    size_t size = header.member_size;
     if (size < header.size + TRAILER_SIZE || size > MAX_MEMBER || pz_fill(src, size + 2) || size > src->avail)
         return 0;
     if (src->avail > size && (src->avail - size < 2 || pz_get_le(src->next + size, 2) != 0x8b1f))

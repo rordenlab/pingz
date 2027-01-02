@@ -11,7 +11,7 @@ Parallel gzip in C11 on the native zlib-ng API (`zng_*`). See README.md for usag
 ## Layout
 
 - `pingz.c` options, compiled twice: `pingz` is like pigz, and `gingz` (`-DPINGZ_LIKE_GZIP`) like gzip; `pz_file.c` files and metadata; `pz_format.c` gzip, zip and zlib headers, indexes, NIfTI layout
-- `pz_deflate.c`, `pz_inflate.c` compression and decompression; `pz_bgzf.c` BGZF, and reading MiGz and mgzip; `pz_ring.c` threads and job queue; `pz_lzw.c` `.Z` files
+- `pz_deflate.c`, `pz_inflate.c` compression and decompression; `pz_bgzf.c` BGZF, and reading MiGz, mgzip and pgzip; `pz_ring.c` threads and job queue; `pz_lzw.c` `.Z` files
 - `pz_library.c`, `pingz.h` library, built with `-DPINGZ_LIBRARY=STATIC` or `SHARED`; it must not print or exit
 - `pz_port.h` system-specific code
 - `wasm/` module for web pages, built with `emcmake cmake`; NiiVue embeds it with `embed.mjs`

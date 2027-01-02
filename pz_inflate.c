@@ -977,7 +977,7 @@ static int inflate_members(pz_source *src, FILE *fout, int32_t threads, zng_stre
 
     while ((found = next_header(src, &header)) == 1 && header.method == Z_DEFLATED) {
         src->format = header.format;
-        src->sized = header.member_size || header.data_size;
+        src->sized = header.member_size != 0;
         if (src->sized && threads > 1 && src->inflater == NULL && !tried_sizes) {
             tried_sizes = 1; /* it may use no input, and starting threads for each part of a mixed file is slow */
             if (pz_inflate_sized(src, fout, threads, totals))

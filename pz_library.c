@@ -428,8 +428,7 @@ static int next_member(pingz_file *file) {
     int err = strm->avail_in < 1024 ? fill(file, cursor) : PINGZ_OK; /* most headers fit */
 
     if (!err && strm->avail_in >= 2 && pz_get_le(strm->next_in, 2) == 0x8b1f) {
-        file->sized = pz_read_header(strm->next_in, strm->avail_in, &header) == 0 &&
-                      (header.member_size || header.data_size);
+        file->sized = pz_read_header(strm->next_in, strm->avail_in, &header) == 0 && header.member_size;
         zng_inflateReset(strm);
         cursor->stream_end = 0;
         return PINGZ_OK;
@@ -572,8 +571,8 @@ int pingz_open(pingz_file **result, const char *path, int threads) {
     file->header_size = (uint32_t)header.size;
     file->first_block = header.first_block;
     file->block_size = header.first_block ? header.block_size : 0;
-    file->sized = header.member_size || header.data_size;
-    if (header.member_size) {
+    file->sized = header.member_size != 0;
+    if (header.member_size && header.size == BGZF_HEADER_SIZE) {
         file->gap = TRAILER_SIZE + BGZF_HEADER_SIZE;
         if (header.member_size > file->gap && header.member_size <= file->cursor->strm.avail_in) /* so that reading a header is fast */
             file->first_block = pz_get_le(file->cursor->strm.next_in + header.member_size - 4, 4);

@@ -30,6 +30,8 @@
 #define BLOCKS_ID 0x5a50 /* "PZ" */
 #define BGZF_ID 0x4342 /* "BC" */
 #define MIGZ_ID 0x5a4d /* "MZ", also in mgzip */
+#define PGZIP_ID 0x4749 /* "IG", also in old versions of mgzip */
+#define TRAILER_SIZE 8
 
 #define ZIP_LOCAL_SIZE 30       /* without the name and extra field */
 #define ZIP_ENCRYPTED 1
@@ -179,7 +181,7 @@ static void write_zip_trailer(FILE *fout, const pz_header *header, size_t header
     pz_put_le(fout, 0, 2);
 }
 
-static void read_extra(const uint8_t *next, const uint8_t *end, pz_header *header) {
+static void read_extra(const uint8_t *next, const uint8_t *end, pz_header *header, uint32_t *data_size) {
     while (end - next >= 4) {
         uint32_t id = pz_get_le(next, 2);
         uint32_t len = pz_get_le(next + 2, 2);
@@ -193,8 +195,10 @@ static void read_extra(const uint8_t *next, const uint8_t *end, pz_header *heade
                 header->block_size = pz_get_le(data + 5, 4);
             } else if (id == BGZF_ID && len == 2)
                 header->member_size = pz_get_le(data, 2) + 1;
-            else if (id == MIGZ_ID && len == 4)
-                header->data_size = pz_get_le(data, 4);
+            else if (id == PGZIP_ID && len == 4)
+                header->member_size = pz_get_le(data, 4);
+            else if (id == MIGZ_ID && len == 4) /* only has the size of the deflate data */
+                *data_size = pz_get_le(data, 4);
         } else if (id == ZIP64_ID) {
             header->zip64 = 1;
             /* Only has the lengths that do not fit in the header */
@@ -226,7 +230,7 @@ static int read_zip_header(const uint8_t *buf, size_t len, pz_header *header) {
     header->stored.in = pz_get_le(buf + 18, 4);
     header->stored.out = pz_get_le(buf + 22, 4);
     header->name = (const char *)buf + ZIP_LOCAL_SIZE;
-    read_extra(buf + ZIP_LOCAL_SIZE + header->name_len, buf + header->size, header);
+    read_extra(buf + ZIP_LOCAL_SIZE + header->name_len, buf + header->size, header, NULL);
     return 0;
 }
 
@@ -391,6 +395,7 @@ static const char *get_string(const uint8_t **next, const uint8_t *end) {
 int pz_read_header(const uint8_t *buf, size_t len, pz_header *header) {
     const uint8_t *next = buf + 10;
     const uint8_t *end = buf + len;
+    uint32_t data_size = 0;
 
     memset(header, 0, sizeof(*header));
     if (len >= 4 && pz_get_le(buf, 4) == PZ_ZIP_LOCAL)
@@ -418,7 +423,7 @@ int pz_read_header(const uint8_t *buf, size_t len, pz_header *header) {
         next += 2;
         if (extra_len > (size_t)(end - next))
             return -1;
-        read_extra(next, next + extra_len, header);
+        read_extra(next, next + extra_len, header, &data_size);
         next += extra_len;
     }
     if (buf[3] & FLAG_NAME) {
@@ -434,6 +439,8 @@ int pz_read_header(const uint8_t *buf, size_t len, pz_header *header) {
         next += 2;
     }
     header->size = (size_t)(next - buf);
+    if (data_size) /* if this overflows, it is too small to be used */
+        header->member_size = (uint32_t)header->size + data_size + TRAILER_SIZE;
     return 0;
 }
 
