@@ -14,8 +14,9 @@
 #include "pz.h"
 #include "pz_port.h"
 
-static const char *const compressed_suffixes[] = {".gz", "-gz", ".tgz", ".bgz", ".z", "-z", "_z", ".Z", ".zz", "-zz",
-                                                  ".zip", ".ZIP", NULL};
+static const char *const pigz_suffixes[] = {".gz", "-gz", ".tgz", ".bgz", ".z", "-z", "_z", ".Z", ".zz", "-zz",
+                                            ".zip", ".ZIP", NULL};
+static const char *const gzip_suffixes[] = {".gz", "-gz", ".tgz", ".taz", ".z", "-z", "_z", ".Z", NULL};
 static char *volatile partial_output;
 static char *volatile partial_index;
 
@@ -56,37 +57,43 @@ const char *pz_base_name(const char *path) {
     return base;
 }
 
-/* Return whether name is longer than suffix and ends with it */
+static const char *const *known_suffixes(void) {
+    return pz_like_gzip ? gzip_suffixes : pigz_suffixes;
+}
+
+/* Return whether name is longer than suffix and ends with it. Like gzip, in upper or lower case. */
 static int has_suffix(const char *name, const char *suffix) {
     size_t name_len = strlen(name);
     size_t suffix_len = strlen(suffix);
 
-    return name_len > suffix_len && strcmp(name + name_len - suffix_len, suffix) == 0;
+    if (name_len <= suffix_len)
+        return 0;
+    name += name_len - suffix_len;
+    return (pz_like_gzip ? strcasecmp(name, suffix) : strcmp(name, suffix)) == 0;
 }
 
 static const char *find_suffix(const char *name, const char *user_suffix) {
     if (has_suffix(name, user_suffix))
         return user_suffix;
-    for (const char *const *suffix = compressed_suffixes; *suffix; suffix++)
+    for (const char *const *suffix = known_suffixes(); *suffix; suffix++)
         if (has_suffix(name, *suffix))
             return *suffix;
     return NULL;
 }
 
-/* Return the name of the decompressed file, or NULL if path has no known suffix. The name in the header
- * comes from an untrusted file, so only its last component is used. */
+/* Return the name of the decompressed file, or path if it has no known suffix, as in a listing. The name in the
+ * header comes from an untrusted file, so only its last component is used. */
 static char *decompressed_name(const char *path, const pz_settings *settings, const pz_header *header) {
     const char *suffix = find_suffix(path, settings->suffix);
     size_t dir_len = (size_t)(pz_base_name(path) - path);
+    int is_tar = suffix != NULL && (strcmp(suffix, ".tgz") == 0 || strcmp(suffix, ".taz") == 0);
 
-    if (suffix == NULL)
-        return NULL;
     if ((settings->restore & PZ_NAME) && header->name != NULL) {
         const char *base = pz_base_name(header->name);
         if (*base && strcmp(base, ".") != 0 && strcmp(base, "..") != 0)
             return join(path, dir_len, base);
     }
-    return join(path, strlen(path) - strlen(suffix), strcmp(suffix, ".tgz") == 0 ? ".tar" : "");
+    return join(path, strlen(path) - (suffix ? strlen(suffix) : 0), is_tar ? ".tar" : "");
 }
 
 /* ===========================================================================
@@ -122,31 +129,27 @@ static int confirm_overwrite(const char *path) {
 
 /* ===========================================================================
  * Create a new output file. An existing one is removed instead of truncated, so that a link is replaced
- * and not followed.
+ * and not followed. Returns 0, or as pz_error or pz_warn.
  */
-static FILE *create_output(char *path, char *volatile *partial, const struct stat *input, int force) {
+static int create_output(char *path, char *volatile *partial, const struct stat *input, int force, FILE **fout) {
     struct stat existing;
 
     if (lstat(path, &existing) == 0) {
-        if (SAME_FILE(&existing, input)) {
-            pz_error("skipping: output would replace the input");
-            return NULL;
-        }
-        if (!force && !confirm_overwrite(path)) {
-            pz_error("skipping: %s exists", path);
-            return NULL;
-        }
+        if (SAME_FILE(&existing, input))
+            return pz_error("skipping: output would replace the input");
+        if (!force && !confirm_overwrite(path))
+            return pz_warn("skipping: %s exists", path);
         unlink(path);
     }
     *partial = path; /* before the file exists, as a signal can arrive at any time */
     /* Private until it gets the permissions of the input, if that is a file */
     int fd = open(path, PZ_CREATE_FLAGS, S_ISREG(input->st_mode) ? 0600 : 0666);
-    FILE *fout = fd < 0 ? NULL : fdopen(fd, "wb");
-    if (fout == NULL) {
+    *fout = fd < 0 ? NULL : fdopen(fd, "wb");
+    if (*fout == NULL) {
         *partial = NULL;
-        pz_error("cannot create %s: %s", path, strerror(errno));
+        return pz_error("cannot create %s: %s", path, strerror(errno));
     }
-    return fout;
+    return 0;
 }
 
 /* ===========================================================================
@@ -160,6 +163,10 @@ static const char *describe_format(const pz_source *src, const pz_header *header
     if (src->avail >= 4 && pz_get_le(magic, 4) == PZ_ZIP_LOCAL)
         return header->format == PZ_ZIP ? "unsupported zip compression method" : "corrupt: damaged zip header";
     return "not in a supported format";
+}
+
+static double percent_saved(const pz_totals *totals) {
+    return totals->out ? 100 - 100.0 * (double)totals->in / (double)totals->out : 0.0;
 }
 
 /* ===========================================================================
@@ -205,10 +212,47 @@ static void print_totals(const char *path, const pz_settings *settings, const pz
     if (no_size || (header->format != PZ_LZW && totals->in > totals->out + (totals->out >> 10) + 12))
         printf("?  unk    ");
     else
-        printf(" %6.1f%%  ", totals->out ? 100 - 100.0 * (double)totals->in / (double)totals->out : 0.0);
+        printf(" %6.1f%%  ", percent_saved(totals));
     printf("%.*s\n", name_len, name);
     if (pz_verbosity > 1 && header->comment != NULL)
         printf("%s\n", header->comment);
+}
+
+/* Print one line of a listing, in the format of gzip. size is that of the compressed file. */
+static void list_like_gzip(const char *path, const pz_settings *settings, const pz_header *header, uint64_t size,
+                           time_t mtime, const pz_totals *totals) {
+    static int first = 1;
+    char *name = decompressed_name(path == NULL ? "stdout" : path, settings, header);
+    time_t when = header->mtime && (settings->restore & PZ_TIME) ? (time_t)header->mtime : mtime;
+
+    if (first && pz_verbosity > 1)
+        printf("method  crc     date  time  ");
+    if (first && pz_verbosity > 0)
+        printf("%19s %19s  ratio uncompressed_name\n", "compressed", "uncompressed");
+    first = 0;
+    if (pz_verbosity > 1) {
+        struct tm *then = localtime(&when);
+        char text[16] = "??? ?? ??:??";
+        if (then != NULL)
+            strftime(text, sizeof(text), "%b %e %H:%M", then);
+        printf("%s %08" PRIx32 " %s ", header->format == PZ_LZW ? "compr" : "defla",
+               header->format == PZ_LZW ? UINT32_MAX : totals->check, text);
+    }
+    printf("%19" PRIu64 " %19" PRIu64 " %5.1f%% %s\n", size, totals->out, percent_saved(totals), name);
+    free(name);
+}
+
+/* Print what -v adds in gzip after a file is done */
+static void report_like_gzip(const char *path, const char *output, const pz_settings *settings,
+                             const pz_totals *totals) {
+    fprintf(stderr, "%s:\t", path == NULL ? "stdin" : path);
+    if (settings->test)
+        fputs(" OK", stderr);
+    else
+        fprintf(stderr, "%5.1f%%", percent_saved(totals));
+    if (output != NULL)
+        fprintf(stderr, " -- %s %s", settings->keep ? "created" : "replaced with", output);
+    fputc('\n', stderr);
 }
 
 /* ===========================================================================
@@ -264,17 +308,15 @@ static int finish_output(FILE *fout, const char *output, const struct stat *inpu
 
 /* Create the index of path, which is open as fout. *name is set to its allocated name. By default, that is
  * where bgzip or pingz_open looks. */
-static FILE *create_index(const char *path, FILE *fout, const struct stat *input, const pz_settings *settings,
-                          char **name) {
+static int create_index(const char *path, FILE *fout, const struct stat *input, const pz_settings *settings,
+                        char **name, FILE **findex) {
     struct stat output, existing;
 
     *name = settings->index_name ? join("", 0, settings->index_name)
                                  : join(path, strlen(path), settings->deflate.bgzf ? ".gzi" : "idx");
-    if (fstat(fileno(fout), &output) == 0 && lstat(*name, &existing) == 0 && SAME_FILE(&output, &existing)) {
-        pz_error("skipping: the index would replace the output");
-        return NULL;
-    }
-    return create_output(*name, &partial_index, input, settings->force);
+    if (fstat(fileno(fout), &output) == 0 && lstat(*name, &existing) == 0 && SAME_FILE(&output, &existing))
+        return pz_error("skipping: the index would replace the output");
+    return create_output(*name, &partial_index, input, settings->force, findex);
 }
 
 /* ===========================================================================
@@ -334,10 +376,7 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
     if (path != NULL && !settings->to_stdout && !settings->test) {
         output = settings->decompress ? decompressed_name(path, settings, &header)
                                       : join(path, strlen(path), settings->suffix);
-        if (output == NULL)
-            status = pz_error("skipping: does not have a compressed suffix");
-        else if ((fout = create_output(output, &partial_output, info, settings->force)) == NULL)
-            status = -1;
+        status = create_output(output, &partial_output, info, settings->force, &fout);
         if (status)
             goto done;
     } else if (!settings->decompress && !settings->force && isatty(fileno(stdout))) {
@@ -345,20 +384,29 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
         goto done;
     }
 
-    if (pz_verbosity > 1 && !settings->list)
+    if (pz_verbosity > 1 && !settings->list && !pz_like_gzip)
         fprintf(stderr, "%s to %s\n", path ? path : "<stdin>", output ? output : fout ? "<stdout>" : "<none>");
     if (settings->decompress) {
         status = header.format == PZ_LZW
                      ? pz_unlzw(&src, fout, &totals)
                      : pz_inflate(&src, fout, settings->deflate.threads, pass_through, &totals);
-        if (settings->list && status >= 0)
-            print_totals(path, settings, &header, &totals);
+        if (pz_like_gzip && status == 0 && src.trailing) {
+            (void)pz_warn("warning: trailing junk was ignored");
+            status = 1;
+        }
+        if (settings->list && status >= 0) {
+            if (pz_like_gzip)
+                list_like_gzip(path, settings, &header, S_ISREG(info->st_mode) ? (uint64_t)info->st_size : src.total,
+                               info->st_mtime, &totals);
+            else
+                print_totals(path, settings, &header, &totals);
+        }
     } else {
         if (settings->index) {
-            findex = create_index(output, fout, info, settings, &index_name);
+            status = create_index(output, fout, info, settings, &index_name, &findex) ? -1 : 0; /* remove output */
             opts.index = &index;
-            status = findex ? 0 : -1;
         }
+        opts.totals = &totals;
         if (status == 0)
             status = pz_deflate(fin, fout, &opts);
         if (status == 0 && findex != NULL) {
@@ -373,6 +421,8 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
     if (findex != NULL)
         status = finish_output(findex, index_name, info, 0, settings->sync, status);
     partial_output = partial_index = NULL;
+    if (pz_like_gzip && pz_verbosity > 1 && !settings->list && status >= 0)
+        report_like_gzip(path, output, settings, &totals);
 
 done:
     free(output);
@@ -457,13 +507,13 @@ int pz_process(const char *path, const pz_settings *settings) {
     if (path == NULL) {
         if (fstat(fileno(stdin), &info) != 0)
             memset(&info, 0, sizeof(info));
-        return process_stream(stdin, NULL, &info, settings) != 0;
+        return process_stream(stdin, NULL, &info, settings);
     }
 
     int missing = lstat(path, &info) != 0;
     if (missing && errno == ENOENT && (settings->decompress || settings->list)) {
         const char *suffix = settings->suffix;
-        for (const char *const *next = compressed_suffixes; missing && suffix; suffix = *next++) {
+        for (const char *const *next = known_suffixes(); missing && suffix; suffix = *next++) {
             free(found);
             found = join(path, strlen(path), suffix);
             missing = lstat(found, &info) != 0;
@@ -472,19 +522,32 @@ int pz_process(const char *path, const pz_settings *settings) {
             pz_input_name = path = found;
     }
     int is_link = !missing && S_ISLNK(info.st_mode);
+    int in_place = !settings->to_stdout && !settings->test && !settings->list;
+    /* gzip follows links and reads devices unless it would replace them. pigz only follows links with -c. */
+    int replaces = pz_like_gzip ? in_place : !settings->to_stdout;
+    /* Like gzip, -q and -r ignore files with the wrong suffix, unless there is a -v */
+    int silent = pz_like_gzip && pz_verbosity < (settings->recurse ? 2 : 1);
     if (missing)
         status = pz_error("skipping: %s", strerror(errno));
-    else if (is_link && !settings->force && !settings->to_stdout)
+    else if (is_link && !settings->force && replaces)
         status = pz_error("skipping: is a symbolic link");
     else if (is_link && stat(path, &info) != 0)
         status = pz_error("skipping: %s", strerror(errno));
     else if (S_ISDIR(info.st_mode)) /* a link can lead out of the tree, or back into it */
         status = settings->recurse && !is_link ? process_directory(path, settings)
-                                               : pz_error("skipping: is a directory");
-    else if (!S_ISREG(info.st_mode) && !S_ISFIFO(info.st_mode))
-        status = pz_error("skipping: is a special file or device");
-    else if (!settings->decompress && !settings->list && !settings->force && has_suffix(path, settings->suffix))
-        pz_error("skipping: ends with %s", settings->suffix); /* as in pigz, the exit status is 0 */
+                                               : pz_warn("skipping: is a directory");
+    else if (!S_ISREG(info.st_mode) && (pz_like_gzip ? in_place : !S_ISFIFO(info.st_mode)))
+        status = pz_warn("skipping: is a special file or device");
+    else if (!settings->decompress && !settings->list && !settings->force &&
+             (pz_like_gzip ? in_place && find_suffix(path, settings->suffix) : has_suffix(path, settings->suffix))) {
+        if (!silent)
+            (void)pz_warn("skipping: ends with %s", find_suffix(path, settings->suffix)); /* the exit status is 0 */
+    } else if (settings->decompress && (in_place || (pz_like_gzip && settings->recurse && !settings->to_stdout)) &&
+               find_suffix(path, settings->suffix) == NULL) {
+        if (!silent)
+            status = pz_warn("skipping: does not have a compressed suffix");
+    } else if (pz_like_gzip && in_place && info.st_nlink > 1 && !settings->force)
+        status = pz_warn("skipping: has other hard links");
     else {
         FILE *fin = fopen(path, "rb");
         if (fin == NULL)
@@ -492,12 +555,11 @@ int pz_process(const char *path, const pz_settings *settings) {
         else {
             status = process_stream(fin, path, &info, settings);
             fclose(fin); /* Windows cannot remove an open file */
-            if ((status == 0 || status == 1) && !settings->keep && !settings->to_stdout &&
-                !settings->test && !settings->list)
+            if ((status == 0 || status == 1) && !settings->keep && in_place)
                 status |= remove_input(path, &info, settings->force);
         }
     }
     free(found);
     pz_input_name = NULL;
-    return status != 0;
+    return status;
 }

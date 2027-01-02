@@ -13,7 +13,16 @@
 #include "pz.h"
 #include "pz_port.h"
 
-#define EXIT_USAGE 64
+/* This file is compiled for two programs, which share the rest */
+#ifdef PINGZ_LIKE_GZIP
+#define PROGRAM "gingz"
+const int pz_like_gzip = 1;
+#else
+#define PROGRAM "pingz"
+const int pz_like_gzip = 0;
+#endif
+
+#define EXIT_USAGE (pz_like_gzip ? 1 : 64)
 /* Options without a short form */
 #define INDEX 1
 #define DEPENDENT 2
@@ -38,8 +47,8 @@ static const struct {
 };
 
 static void show_help(void) {
-    printf("Usage: pingz [options] [files ...]\n\n"
-           "Compress files in place, adding the suffix .gz, or stdin to stdout. Most options are those of pigz.\n\n"
+    printf("Usage: %s [options] [files ...]\n\n"
+           "Compress files in place, adding the suffix .gz, or stdin to stdout. Most options are those of %s.\n\n"
            "  -0 to -9, --fast, --best : compression level (default 6)\n"
            "  -A, --alias name     : name to store in a zip file for stdin or with -n (default -)\n"
            "  -b, --blocksize n    : block size in KiB (default 1024, 256 with -R, or 128 with --dependent).\n"
@@ -47,7 +56,7 @@ static void show_help(void) {
            "      --bgzf           : write BGZF, the blocked gzip of bgzip and samtools\n"
            "  -c, --stdout         : write to standard output, keep files\n"
            "  -C, --comment text   : store a comment in a gzip or zip file\n"
-           "  -d, --decompress     : decompress .gz, .zz and .Z files, or the first entry of a .zip file\n"
+           "  -d, --decompress     : decompress gzip, zlib and .Z data, or the first entry of a zip file\n"
            "  -f, --force          : overwrite, compress .gz files and links, write to a terminal\n"
            "  -h, --help           : show this help\n"
            "  -H, --huffman        : only use Huffman coding\n"
@@ -62,8 +71,8 @@ static void show_help(void) {
            "  -M, --time           : store or restore the modification time\n"
            "  -n, --no-name        : do not store or restore the name or modification time\n"
            "  -N, --name           : store or restore the name and modification time\n"
-           "  -p, --processes n    : number of threads (default: all available processors)\n"
-           "  -q, --quiet          : no messages, even on error\n"
+           "  -p, --processes n    : number of threads (default: all available processors%s)\n"
+           "  -q, --quiet          : %s\n"
            "  -r, --recursive      : process the contents of directories\n"
            "  -R, --rsyncable      : limit how far a change in the input affects the output\n"
            "  -S, --suffix .sss    : use suffix .sss instead of .gz\n"
@@ -74,15 +83,17 @@ static void show_help(void) {
            "  -Y, --synchronous    : write output to permanent storage before removing the input\n"
            "  -z, --zlib           : write a zlib file, with the suffix .zz\n"
            "  --                   : treat all further arguments as files\n\n"
-           "-11 is the same as -9. -F, -I, -J and -O have no effect.\n");
+           "-11 is the same as -9. -F, -I, -J and -O have no effect.\n",
+           PROGRAM, pz_like_gzip ? "gzip and pigz" : "pigz", pz_like_gzip ? ", but 1 to compress" : "",
+           pz_like_gzip ? "no warnings" : "no messages, even on error");
 }
 
 int pz_error(const char *format, ...) {
     va_list args;
 
-    if (pz_verbosity == 0)
+    if (pz_verbosity == 0 && !pz_like_gzip) /* in gzip, -q only hides warnings */
         return -1;
-    fputs("pingz: ", stderr);
+    fputs(PROGRAM ": ", stderr);
     if (pz_input_name != NULL)
         fprintf(stderr, "%s: ", pz_input_name);
     va_start(args, format);
@@ -140,10 +151,15 @@ static int32_t parse_level(const char **arg) {
     return level;
 }
 
+static int needs_parameter(char letter) {
+    return strchr("AbCIJpS", letter) != NULL;
+}
+
 static void set_option(pz_settings *settings, char letter) {
     char option[3] = {'-', letter, 0};
 
     switch (letter) {
+    case 'a': if (!pz_like_gzip) usage_error("invalid option", option); break; /* converts text on other systems */
     case '1': case '9': settings->deflate.level = letter - '0'; break;
     case 'c': settings->to_stdout = 1; break;
     case 'd': settings->decompress = 1; break;
@@ -155,7 +171,7 @@ static void set_option(pz_settings *settings, char letter) {
     case 'k': settings->keep = 1; break;
     case 'K': settings->deflate.header.format = PZ_ZIP; settings->suffix = ".zip"; break;
     case 'l': settings->list = 1; break;
-    case 'L': printf("pingz %s\nCopyright (C) 2026 pingz contributors\nSubject to the terms of the zlib license.\n"
+    case 'L': printf(PROGRAM " %s\nCopyright (C) 2026 pingz contributors\nSubject to the terms of the zlib license.\n"
                      "No warranty is provided or implied.\n", PINGZ_VERSION); exit(0);
     case 'm': case 'T': settings->store &= ~PZ_TIME; settings->restore &= ~PZ_TIME; break;
     case 'M': settings->store |= PZ_TIME; settings->restore |= PZ_TIME; break;
@@ -168,7 +184,7 @@ static void set_option(pz_settings *settings, char letter) {
     case 'U': settings->deflate.strategy = Z_RLE; break;
     case 'v': pz_verbosity++; break;
     case 'V':
-        printf("pingz %s (zlib-ng %s)\n", PINGZ_VERSION, zlibng_version());
+        printf(PROGRAM " %s (zlib-ng %s)\n", PINGZ_VERSION, zlibng_version());
         exit(0);
     case DEPENDENT: settings->deflate.independent = 0; break;
     case INDEX: settings->index = 1; break;
@@ -179,13 +195,32 @@ static void set_option(pz_settings *settings, char letter) {
     }
 }
 
+/* Return the letter of a long option, or 0. Like gzip, *value is what follows =, and a name can be shortened as long
+ * as only one option starts with it. */
+static char find_long_option(const char *name, const char **value) {
+    size_t len = pz_like_gzip ? strcspn(name, "=") : strlen(name);
+    char found = 0;
+    int several = 0;
+
+    *value = name[len] ? name + len + 1 : NULL;
+    for (size_t i = 0; i < sizeof(long_options) / sizeof(long_options[0]); i++) {
+        if (strncmp(name, long_options[i].name, len) != 0)
+            continue;
+        if (long_options[i].name[len] == 0)
+            return long_options[i].letter;
+        several |= found && found != long_options[i].letter;
+        found = long_options[i].letter;
+    }
+    return pz_like_gzip && !several ? found : 0;
+}
+
 /* ===========================================================================
  * Process an argument. *pending is the option that still needs a parameter, or 0. Returns 0 if the
  * argument is a file.
  */
 static int parse_argument(pz_settings *settings, const char *arg, char *pending) {
     if (*pending) {
-        if (*arg == '-')
+        if (*arg == '-' && !pz_like_gzip)
             usage_error("missing parameter before", arg);
         set_parameter(settings, *pending, arg);
         *pending = 0;
@@ -199,23 +234,22 @@ static int parse_argument(pz_settings *settings, const char *arg, char *pending)
         return 1;
     }
     if (arg[1] == '-') {
-        size_t count = sizeof(long_options) / sizeof(long_options[0]);
-        for (size_t i = 0; i < count; i++) {
-            if (strcmp(arg + 2, long_options[i].name) != 0)
-                continue;
-            char letter = long_options[i].letter;
-            if (strchr("AbCIJpS", letter) != NULL)
-                *pending = letter;
-            else
-                set_option(settings, letter);
-            return 1;
-        }
-        usage_error("invalid option", arg);
+        const char *value;
+        char letter = find_long_option(arg + 2, &value);
+        if (letter == 0 || (value != NULL && !needs_parameter(letter)))
+            usage_error("invalid option", arg);
+        if (value != NULL)
+            set_parameter(settings, letter, value);
+        else if (needs_parameter(letter))
+            *pending = letter;
+        else
+            set_option(settings, letter);
+        return 1;
     }
     while (*++arg) {
         if (*arg >= '0' && *arg <= '9')
             settings->deflate.level = parse_level(&arg);
-        else if (strchr("AbCIJpS", *arg) != NULL) {
+        else if (needs_parameter(*arg)) {
             /* The parameter can follow directly, as in -p4 */
             if (arg[1])
                 set_parameter(settings, *arg, arg + 1);
@@ -226,6 +260,20 @@ static int parse_argument(pz_settings *settings, const char *arg, char *pending)
             set_option(settings, *arg);
     }
     return 1;
+}
+
+/* Like gzip, only use what affects speed and size, and ignore the rest, which could surprise a script */
+static void parse_gzip_environment(pz_settings *settings, const char *arg) {
+    const char *value;
+
+    if (arg[0] == '-' && arg[1] == '-') {
+        char letter = find_long_option(arg + 2, &value);
+        if (letter && value == NULL && strchr("19RY", letter))
+            set_option(settings, letter);
+    } else if (arg[0] == '-')
+        while (*++arg && !needs_parameter(*arg))
+            if (*arg >= '1' && *arg <= '9')
+                settings->deflate.level = *arg - '0';
 }
 
 static void parse_environment(pz_settings *settings, const char *variable) {
@@ -240,7 +288,9 @@ static void parse_environment(pz_settings *settings, const char *variable) {
         usage_error("out of memory", variable);
     strcpy(copy, value);
     for (char *arg = strtok(copy, " \t"); arg != NULL; arg = strtok(NULL, " \t"))
-        if (!parse_argument(settings, arg, &pending))
+        if (pz_like_gzip)
+            parse_gzip_environment(settings, arg);
+        else if (!parse_argument(settings, arg, &pending))
             usage_error("cannot provide files in the environment variable", variable);
     if (pending)
         usage_error("missing parameter in the environment variable", variable);
@@ -272,7 +322,8 @@ int main(int argc, char **argv) {
     settings.suffix = ".gz";
     settings.alias = "-";
     parse_environment(&settings, "GZIP");
-    parse_environment(&settings, "PIGZ");
+    if (!pz_like_gzip)
+        parse_environment(&settings, "PIGZ");
 
     const char *program = pz_base_name(argc > 0 ? argv[0] : "");
     size_t program_len = strcspn(program, "."); /* without .exe */
@@ -289,7 +340,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--") == 0 && !pending) {
             while (++i < argc)
-                argv[num_files++] = argv[i];
+                argv[num_files++] = pz_like_gzip && strcmp(argv[i], "-") == 0 ? NULL : argv[i];
         } else if (!parse_argument(&settings, argv[i], &pending))
             argv[num_files++] = strcmp(argv[i], "-") == 0 ? NULL : argv[i]; /* NULL is stdin */
     }
@@ -297,6 +348,8 @@ int main(int argc, char **argv) {
         usage_error("missing parameter at the end of", "arguments");
 
     pz_options *deflate = &settings.deflate;
+    if (settings.list && pz_like_gzip) /* the size at the end of the file can be wrong */
+        settings.decompress = settings.test = 1;
     if (deflate->level == 11) {
         if (!settings.decompress && !settings.list)
             pz_error("-11 needs zopfli, using -9");
@@ -324,15 +377,15 @@ int main(int argc, char **argv) {
     if (deflate->header.format != PZ_GZIP && !settings.decompress && !settings.list) {
         if (settings.to_stdout && (num_files > 1 || settings.recurse)) /* only one could be read */
             usage_error("several files cannot be written to stdout with", "--zip or --zlib");
-        if (deflate->header.format == PZ_ZLIB && deflate->header.comment != NULL) {
-            pz_error("warning: zlib files cannot store a comment");
-            status = 1;
-        }
+        if (deflate->header.format == PZ_ZLIB && deflate->header.comment != NULL)
+            status = pz_warn("warning: zlib files cannot store a comment");
     }
     if (deflate->block_size == 0) {
         deflate->block_size = (deflate->rsyncable ? 256 : deflate->independent ? 1024 : 128) * 1024;
         deflate->fit_images = deflate->independent && !deflate->rsyncable;
     }
+    if (deflate->threads == 0 && pz_like_gzip && !settings.decompress)
+        deflate->threads = 1;
     if (deflate->threads == 0) {
         deflate->threads = pz_num_processors();
         if (deflate->threads < 1 || deflate->threads > PZ_MAX_THREADS)
@@ -341,6 +394,9 @@ int main(int argc, char **argv) {
 
     signal(SIGINT, stop);
     signal(SIGTERM, stop);
+#ifdef SIGXFSZ
+    signal(SIGXFSZ, stop); /* the limit of ulimit -f */
+#endif
 #ifdef SIGPIPE
     if (signal(SIGPIPE, stop) == SIG_IGN)
         signal(SIGPIPE, SIG_IGN);
@@ -355,9 +411,7 @@ int main(int argc, char **argv) {
         status |= pz_process(argv[i], &settings);
     if (num_files == 0)
         status |= pz_process(NULL, &settings);
-    if (fclose(stdout) != 0 && status == 0) {
-        pz_error("write error");
-        status = 1;
-    }
-    return status;
+    if (fclose(stdout) != 0 && status >= 0)
+        status = pz_error("write error");
+    return pz_like_gzip && status > 0 ? 2 : status != 0;
 }

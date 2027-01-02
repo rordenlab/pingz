@@ -33,6 +33,7 @@
 #    define ftello _ftelli64
 #  endif
 #  define pz_sync _commit
+#  define strcasecmp _stricmp
 #  ifndef S_ISREG
 #    define S_ISREG(mode) (((mode) & _S_IFMT) == _S_IFREG)
 #    define S_ISDIR(mode) (((mode) & _S_IFMT) == _S_IFDIR)
@@ -51,6 +52,7 @@
 #    include <stdlib.h>
 #    include <string.h>
 #  endif
+#  include <strings.h>
 #  include <sys/time.h>
 #  include <unistd.h>
 #  define SET_BINARY_MODE(file) ((void)(file))

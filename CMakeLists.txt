@@ -101,10 +101,14 @@ endif()
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
 
-add_executable(pingz pingz.c pz_bgzf.c pz_deflate.c pz_file.c pz_format.c pz_inflate.c pz_lzw.c pz_ring.c)
-target_compile_definitions(pingz PRIVATE PINGZ_VERSION="${PROJECT_VERSION}")
-target_link_libraries(pingz PRIVATE ${zlibng_target} Threads::Threads)
-set(targets pingz)
+# The same program, with the options and habits of pigz and of gzip
+set(targets pingz gingz)
+foreach(program ${targets})
+    add_executable(${program} pingz.c pz_bgzf.c pz_deflate.c pz_file.c pz_format.c pz_inflate.c pz_lzw.c pz_ring.c)
+    target_compile_definitions(${program} PRIVATE PINGZ_VERSION="${PROJECT_VERSION}")
+    target_link_libraries(${program} PRIVATE ${zlibng_target} Threads::Threads)
+endforeach()
+target_compile_definitions(gingz PRIVATE PINGZ_LIKE_GZIP)
 if(PINGZ_LIBRARY)
     add_library(libpingz ${PINGZ_LIBRARY} pz_library.c pz_bgzf.c pz_deflate.c pz_format.c pz_inflate.c pz_ring.c)
     set_target_properties(libpingz PROPERTIES OUTPUT_NAME pingz PREFIX lib PUBLIC_HEADER pingz.h
@@ -145,6 +149,7 @@ if(PINGZ_TESTS)
     endif()
     foreach(name roundtrip options)
         add_test(NAME ${name} COMMAND ${CMAKE_COMMAND} -DPINGZ=$<TARGET_FILE:pingz>
+            -DGINGZ=$<TARGET_FILE:gingz>
             -DWORK=${CMAKE_CURRENT_BINARY_DIR}/${name} -P ${CMAKE_CURRENT_SOURCE_DIR}/test/${name}.cmake)
     endforeach()
 endif()

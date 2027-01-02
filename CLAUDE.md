@@ -10,7 +10,7 @@ Parallel gzip in C11 on the native zlib-ng API (`zng_*`). See README.md for usag
 
 ## Layout
 
-- `pingz.c` options; `pz_file.c` files and metadata; `pz_format.c` gzip, zip and zlib headers, indexes, NIfTI layout
+- `pingz.c` options, compiled twice: `pingz` is like pigz, and `gingz` (`-DPINGZ_LIKE_GZIP`) like gzip; `pz_file.c` files and metadata; `pz_format.c` gzip, zip and zlib headers, indexes, NIfTI layout
 - `pz_deflate.c`, `pz_inflate.c` compression and decompression; `pz_bgzf.c` BGZF; `pz_ring.c` threads and job queue; `pz_lzw.c` `.Z` files
 - `pz_library.c`, `pingz.h` library, built with `-DPINGZ_LIBRARY=STATIC` or `SHARED`; it must not print or exit
 - `pz_port.h` system-specific code
@@ -22,6 +22,7 @@ Parallel gzip in C11 on the native zlib-ng API (`zng_*`). See README.md for usag
 - Markers (`00 00 FF FF`) and what looks like a deflate block can occur in any data. Never accept a segment without a good link.
 - Never use `zng_deflateSetDictionary` on a stream after a reset; see `compress_job`.
 - Options follow pigz, and so does success or failure, except where pigz loses data or hangs. List different options in README.md.
+- `gingz` follows GNU gzip instead. Only `pingz.c` and `pz_file.c` may know the difference. macOS has another `gzip`, so `test/options.cmake` skips the comparison with GNU gzip there.
 - Remove an input only after its output has been closed without error.
 - Never patch or vendor zlib-ng. No other compression library.
 - Run ASan, UBSan and TSan after changing threads or parsing.

@@ -9,6 +9,7 @@
 - **Random access.** `--index` writes a small index, so that [indexed_gzip][indexed_gzip] and [rapidgzip][rapidgzip] can read any part of a file without decompressing what precedes it.
 - **Genomics files.** `--bgzf` writes BGZF, the blocked gzip of [bgzip][htslib] and samtools. `pingz` also decompresses BGZF files in parallel; those with another suffix, such as `.bam`, need `-dc`.
 - **Brain images.** In [NIfTI][nifti] images over 1 MiB, blocks start at volumes or slices, so a reader with an index decompresses little more than the volume it needs.
+- **Like `pigz` or like `gzip`.** A second program, [`gingz`](#gingz), does the same with the options and defaults of `gzip`.
 - **Program and library.** `pingz` is a command-line program, and also a [library](#library) for C and C++ that other projects can embed. It reads any part of a file, or compresses data from memory, without starting another program.
 
 ## Compiling
@@ -22,9 +23,11 @@ ctest --test-dir build -C Release
 cmake --install build
 ```
 
+This installs `pingz` and [`gingz`](#gingz), which behaves like `gzip`.
+
 To use your own copy of the zlib-ng source, add `-DZLIBNG_DIR=/path/to/zlib-ng` to the first command. This also works without internet access, as on many cluster nodes.
 
-On Linux, use `cmake -B build-static -DCMAKE_EXE_LINKER_FLAGS=-static -DCMAKE_DISABLE_FIND_PACKAGE_zlib-ng=ON` to build a standalone executable. This builds zlib-ng from source. You can also supply the source with `-DZLIBNG_DIR`. Some distributions require a static C library package, such as `glibc-static`.
+On Linux, use `cmake -B build-static -DCMAKE_EXE_LINKER_FLAGS=-static -DCMAKE_DISABLE_FIND_PACKAGE_zlib-ng=ON` to build standalone executables. This builds zlib-ng from source. You can also supply the source with `-DZLIBNG_DIR`. Some distributions require a static C library package, such as `glibc-static`.
 
 `pingz` is developed on macOS, and also tested on Linux and Windows.
 
@@ -68,6 +71,28 @@ image = indexed_gzip.IndexedGzipFile("scan.nii.gz", index_file="scan.nii.gzidx")
 ```
 
 [dcm2niix][dcm2niix] looks for a program named `pigz`, so a link with that name, placed first in `PATH`, makes it use `pingz`. Use its option `-z o` for blocks that hold whole volumes or slices, as `-z y` sets its own block size.
+
+### gingz
+
+`gingz` is `pingz` for scripts that expect `gzip`. Both are built from the same source, make the same files and accept the same options, but `gingz` behaves like GNU gzip:
+
+| | `pingz` | `gingz` |
+|-|---------|---------|
+| Threads | All available for everything | One to compress, unless you use `-p`. All available to decompress |
+| Exit status | 1 after an error or a warning, 64 for wrong options | 1 after an error or for wrong options, 2 after a warning |
+| Long options | In full, as in `--suffix .x` | Also `--suffix=.x`, and shortened, as in `--decomp` |
+| Options from the environment | Any, in `GZIP` and `PIGZ` | Only `-1` to `-9`, `--fast`, `--best`, `--rsyncable` and `--synchronous`, in `GZIP` |
+| Data after the end that is not gzip | Ignored, or a warning with `-v` | A warning |
+| `-q` | Hides all messages | Hides warnings |
+| `-v` | Shows the names of input and output | Also shows how much smaller the file became |
+| Known suffixes | Also `.bgz`, `.zip` and `.zz` | Those of `gzip`, in upper or lower case, and that of `-S`, `-K` or `-z` |
+| Files that already have one | Skipped if it is the one to add | Skipped for any, unless you use `-f` or `-c` |
+| Links and devices | Links only with `-c` or `-f`, no devices | Also links with `-t` and `-l`, and devices with `-c`, `-t` and `-l` |
+| `-l` | Reads the size at the end of the file, which is modulo 4 GiB | Decompresses the file to find the size |
+| Files with other hard links | Compressed, but not removed | Skipped, unless you use `-f` |
+| `-` after `--` | A file with that name | Standard input |
+
+Links to `gingz` named `gunzip` and `zcat` decompress. Some differences from GNU gzip remain: compressed files are not the same byte for byte, error messages have other words, `-b` is the block size, so `-b 9` is refused, `-H` only uses Huffman coding, `-l` prints no totals, levels such as `-19` are refused, and files in the old `pack` format cannot be read.
 
 ## Library
 
@@ -195,6 +220,8 @@ To repeat the compression tests of ordinary gzip, run `python3 bench/bench.py bu
 - [pgzip][pgzip]: parallel gzip for Go
 - [pgz][pgz]: parallel gzip in Rust
 - [htslib][htslib]: `bgzip` and the library for genomics files that defines BGZF
+- [MiGz][migz]: parallel gzip for Java, which stores the compressed size of each block. `pingz` reads its files as ordinary gzip
+- [mgzip][mgzip]: parallel gzip for Python, which stores the size of each block in the same way as MiGz
 - [libdeflate][libdeflate]: very fast gzip compression and decompression with one thread
 - [zstd][zstd]: a newer compression format
 - [dcm2niix][dcm2niix]: converts DICOM images to NIfTI
@@ -211,6 +238,8 @@ To repeat the compression tests of ordinary gzip, run `python3 bench/bench.py bu
 [pgzip]: https://github.com/klauspost/pgzip
 [pgz]: https://github.com/vorner/pgz
 [htslib]: https://github.com/samtools/htslib
+[migz]: https://github.com/linkedin/migz
+[mgzip]: https://github.com/vinlyx/mgzip
 [libdeflate]: https://github.com/ebiggers/libdeflate
 [zstd]: https://github.com/facebook/zstd
 [dcm2niix]: https://github.com/rordenlab/dcm2niix

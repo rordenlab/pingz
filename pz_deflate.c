@@ -310,5 +310,7 @@ int pz_deflate(FILE *fin, FILE *fout, const pz_options *opts) {
         free(state.jobs[i].out);
     }
     free(state.jobs);
+    if (opts->totals != NULL)
+        *opts->totals = state.totals;
     return status;
 }

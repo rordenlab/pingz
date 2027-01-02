@@ -632,10 +632,13 @@ static pz_thread_ret PZ_THREAD_CALL inflate_thread(void *arg) {
     return 0;
 }
 
-static void stop_threads(pz_inflater *inflater, int have_reader) {
+/* src is NULL if there is no reader yet */
+static void stop_threads(pz_inflater *inflater, pz_source *src) {
     pz_ring_fail(&inflater->ring);
-    if (have_reader)
-        pz_thread_join(inflater->reader);
+    if (src != NULL) {
+        pz_thread_join(inflater->reader); /* it counts in its own copy */
+        src->total = inflater->file.total;
+    }
     while (inflater->num_workers > 0)
         pz_thread_join(inflater->workers[--inflater->num_workers]);
     for (uint64_t i = 0; inflater->segments != NULL && i <= inflater->ring.size; i++) {
@@ -667,7 +670,7 @@ static void start_threads(pz_source *src, int32_t threads, int search, int at_st
     inflater->workers = malloc((size_t)threads * sizeof(*inflater->workers));
     if (inflater->segments == NULL || inflater->workers == NULL ||
         zng_inflateInit2(&inflater->probe, -MAX_WBITS) != Z_OK) {
-        stop_threads(inflater, 0);
+        stop_threads(inflater, NULL);
         return;
     }
     inflater->file = *src;
@@ -685,7 +688,7 @@ static void start_threads(pz_source *src, int32_t threads, int search, int at_st
            pz_thread_create(&inflater->workers[inflater->num_workers], inflate_thread, inflater) == 0)
         inflater->num_workers++;
     if (inflater->num_workers == 0 || pz_thread_create(&inflater->reader, read_thread, inflater) != 0) {
-        stop_threads(inflater, 0);
+        stop_threads(inflater, NULL);
         return;
     }
     src->avail = 0;
@@ -1019,16 +1022,23 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
         status = pz_error("corrupt: damaged or unsupported header");
     else if (status == 0 && pass_through)
         status = copy(src, fout);
-    else if (status == 0 && src->bgzf && pz_has_data(src->next, src->avail))
+    int more = status == 0 && src->avail > 0;
+    /* Look past padding, which can be longer than the buffer */
+    while (status == 0 && src->avail > 0 && !pz_has_data(src->next, src->avail)) {
+        src->avail = 0;
+        status = pz_fill(src, 1);
+    }
+    if (status == 0 && src->bgzf && pz_has_data(src->next, src->avail))
         /* BGZF has so many headers that this is more likely a damaged one. pigz ignores the rest. */
         status = pz_error("corrupt: damaged header, or other data after a BGZF member");
-    else if (status == 0 && src->avail && pz_verbosity > 1) {
+    else if (status == 0 && more && pz_verbosity > 1) {
         pz_error("warning: trailing junk was ignored");
         status = 1;
     }
     if (status < 0 && src->inflater != NULL && !pz_ring_is_finished(&src->inflater->ring))
         pz_exit_if_stdin(src->file);
+    src->trailing = pz_has_data(src->next, src->avail); /* stop_threads can free it */
     if (src->inflater != NULL)
-        stop_threads(src->inflater, 1);
+        stop_threads(src->inflater, src);
     return status;
 }

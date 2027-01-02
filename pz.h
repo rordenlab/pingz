@@ -77,6 +77,7 @@ typedef struct pz_options_s {
     pz_header header;       /* name, comment and mtime to store */
     pz_memory memory[2];    /* the input if there is no file */
     pz_index *index;        /* filled in if not NULL. The caller frees the offsets. */
+    pz_totals *totals;      /* filled in if not NULL */
 } pz_options;
 
 /* Output in memory, enlarged as needed */
@@ -100,14 +101,19 @@ typedef struct pz_source_s {
     pz_format format;       /* of the current member */
     int no_marker;          /* threads are of no use for what is in the buffer, see pz_inflate.c */
     int bgzf;               /* the last member was BGZF */
+    int trailing;           /* set by pz_inflate if it ignored data after the last member, and not just zeros */
     struct pz_inflater_s *inflater; /* if not NULL, its threads read the file */
 } pz_source;
 
 extern const char *pz_input_name;   /* shown in messages, may be NULL */
 extern int pz_verbosity;            /* 0 for -q, 1 by default, 2 for -v */
+extern const int pz_like_gzip;      /* behave like gzip, and not pigz */
 
 /* Print a message to stderr. Always returns -1, so callers can return it. */
 int pz_error(const char *format, ...);
+
+/* The same, but -q always hides it. Returns 2: as after pz_inflate, a warning, and the input must be kept. */
+#define pz_warn(...) (pz_verbosity > 0 ? pz_error(__VA_ARGS__) : 0, 2)
 
 /* Write or read a little-endian number of up to 8 or 4 bytes */
 void pz_put_le(FILE *fout, uint64_t value, int bytes);
@@ -187,7 +193,8 @@ typedef struct pz_settings_s {
 #define PZ_NAME 1
 #define PZ_TIME 2
 
-/* Process a file or directory, or stdin if path is NULL. Returns 0, or 1 after an error or warning. */
+/* Process a file or directory, or stdin if path is NULL. Returns 0, a negative number after an error, or a
+ * positive one after a warning, so that results can be combined with |. */
 int pz_process(const char *path, const pz_settings *settings);
 /* Remove an unfinished output file. Safe to call from a signal handler. */
 void pz_remove_partial(void);
