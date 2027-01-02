@@ -111,7 +111,6 @@ typedef struct pz_inflater_s {
     uint64_t join;          /* blocks to join in a segment */
     int no_join;            /* do not join in this many segments, or if -1, until a member ends. Not shared. */
     pz_source file;         /* only used by the thread that reads, except for the format */
-    uint8_t file_buf[PZ_BUF_SIZE];
     pz_thread reader;
     pz_thread *workers;
     int32_t num_workers;
@@ -648,6 +647,7 @@ static void stop_threads(pz_inflater *inflater, pz_source *src) {
     pz_ring_destroy(&inflater->ring);
     pz_mutex_destroy(&inflater->mutex);
     zng_inflateEnd(&inflater->probe);
+    free(inflater->file.buf);
     free(inflater->workers);
     free(inflater->segments);
     free(inflater);
@@ -668,13 +668,13 @@ static void start_threads(pz_source *src, int32_t threads, int search, int at_st
     pz_mutex_init(&inflater->mutex);
     inflater->segments = calloc((size_t)num_segments + 1, sizeof(*inflater->segments));
     inflater->workers = malloc((size_t)threads * sizeof(*inflater->workers));
-    if (inflater->segments == NULL || inflater->workers == NULL ||
+    inflater->file = *src;
+    inflater->file.buf = inflater->file.next = malloc(src->size);
+    if (inflater->segments == NULL || inflater->workers == NULL || inflater->file.buf == NULL ||
         zng_inflateInit2(&inflater->probe, -MAX_WBITS) != Z_OK) {
         stop_threads(inflater, NULL);
         return;
     }
-    inflater->file = *src;
-    inflater->file.buf = inflater->file.next = inflater->file_buf;
     make_windows(inflater);
     make_code_space(inflater);
     for (size_t i = 0; i < (num_segments + 1) * 256; i++)
@@ -705,7 +705,8 @@ static void consider_threads(pz_source *src, uint32_t block_size, int32_t thread
     if (threads == 1 || src->inflater != NULL || src->no_marker)
         return;
     int search = !block_size && pz_find_marker(src->next, src->avail) == NULL;
-    if (search && (threads < MIN_THREADS_SEARCH || !at_start || feof(src->file)))
+    int little_left = feof(src->file) && src->avail <= PZ_BUF_SIZE; /* the buffer can be larger */
+    if (search && (threads < MIN_THREADS_SEARCH || !at_start || little_left))
         src->no_marker = 1; /* searching again for each small member would be slow */
     else
         start_threads(src, threads, search, at_start);
@@ -794,8 +795,15 @@ int pz_fill(pz_source *src, size_t need) {
     }
     if (feof(src->file)) /* reading a terminal again would wait for more input */
         return 0;
+    if (need > src->size / 2) {
+        uint8_t *larger = realloc(src->buf, 2 * need);
+        if (larger == NULL)
+            return no_memory(src);
+        src->buf = src->next = larger;
+        src->size = 2 * need;
+    }
     src->no_marker = 0;
-    size_t have = fread(src->buf + src->avail, 1, PZ_BUF_SIZE - src->avail, src->file);
+    size_t have = fread(src->buf + src->avail, 1, src->size - src->avail, src->file);
     src->avail += have;
     src->total += have;
     return ferror(src->file) ? pz_error("read error") : 0;
@@ -964,15 +972,15 @@ static int check_trailer(pz_source *src, const pz_header *header, const pz_total
 static int inflate_members(pz_source *src, FILE *fout, int32_t threads, zng_stream *strm, uint8_t *out_buf,
                            pz_totals *totals) {
     pz_header header;
-    int tried_bgzf = 0;
+    int tried_sizes = 0;
     int found;
 
     while ((found = next_header(src, &header)) == 1 && header.method == Z_DEFLATED) {
         src->format = header.format;
-        src->bgzf = header.member_size != 0;
-        if (header.member_size && threads > 1 && src->inflater == NULL && !tried_bgzf) {
-            tried_bgzf = 1; /* it may use no input, and starting threads for each part of a mixed file is slow */
-            if (pz_inflate_bgzf(src, fout, threads, totals))
+        src->sized = header.member_size || header.data_size;
+        if (src->sized && threads > 1 && src->inflater == NULL && !tried_sizes) {
+            tried_sizes = 1; /* it may use no input, and starting threads for each part of a mixed file is slow */
+            if (pz_inflate_sized(src, fout, threads, totals))
                 return -1;
             continue;
         }
@@ -1028,9 +1036,9 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
         src->avail = 0;
         status = pz_fill(src, 1);
     }
-    if (status == 0 && src->bgzf && pz_has_data(src->next, src->avail))
-        /* BGZF has so many headers that this is more likely a damaged one. pigz ignores the rest. */
-        status = pz_error("corrupt: damaged header, or other data after a BGZF member");
+    if (status == 0 && src->sized && pz_has_data(src->next, src->avail))
+        /* These files usually have so many headers that this is more likely a damaged one. pigz ignores the rest. */
+        status = pz_error("corrupt: damaged header, or other data after the last member");
     else if (status == 0 && more && pz_verbosity > 1) {
         pz_error("warning: trailing junk was ignored");
         status = 1;

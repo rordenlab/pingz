@@ -42,6 +42,7 @@ typedef struct pz_header_s {
     uint32_t first_block;   /* uncompressed block lengths, 0 if not described */
     uint32_t block_size;
     uint32_t member_size;   /* of a BGZF member, or 0. Only set by reading. */
+    uint32_t data_size;     /* of the deflate data of a MiGz or mgzip member, or 0. Only set by reading. */
     pz_format format;
     int method;             /* only set by reading: 8 is deflate, 256 is encrypted or above 255 */
     /* Only set by reading a zip header */
@@ -93,14 +94,15 @@ typedef struct pz_buffer_s {
 /* A file being decompressed, with the part that has been read but not used */
 typedef struct pz_source_s {
     FILE *file;
-    uint8_t *buf;           /* at least PZ_BUF_SIZE bytes */
+    uint8_t *buf;
+    size_t size;            /* of buf, at least PZ_BUF_SIZE */
     uint8_t *next;
     size_t avail;
     uint64_t total;         /* bytes read from file */
     pz_buffer *output;      /* if not NULL, gets what pz_inflate decompresses */
     pz_format format;       /* of the current member */
     int no_marker;          /* threads are of no use for what is in the buffer, see pz_inflate.c */
-    int bgzf;               /* the last member was BGZF */
+    int sized;              /* the header of the last member had its size */
     int trailing;           /* set by pz_inflate if it ignored data after the last member, and not just zeros */
     struct pz_inflater_s *inflater; /* if not NULL, its threads read the file */
 } pz_source;
@@ -151,8 +153,8 @@ void pz_fit_nifti(const uint8_t *data, size_t len, uint32_t *first_block, uint32
  * The caller flushes and closes fout. */
 int pz_deflate(FILE *fin, FILE *fout, const pz_options *opts);
 
-/* Read until at least need bytes are available, or the file ends. need is at most PZ_BUF_SIZE / 2.
- * Returns 0, or -1 after an error. */
+/* Read until at least need bytes are available, or the file ends. Enlarges the buffer if need is over half of
+ * it. Returns 0, or -1 after an error. */
 int pz_fill(pz_source *src, size_t need);
 /* Decompress all gzip members, or the first zip entry or zlib stream, to fout, or only check them if fout is
  * NULL. With pass_through, data that is not compressed is copied. Returns as pz_deflate, or 1 after a
@@ -162,9 +164,9 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
  * or -1 after an error. */
 int pz_write_output(const pz_source *src, pz_totals *totals, FILE *fout, const uint8_t *data, size_t len,
                     uint32_t check);
-/* Decompress BGZF members with threads, up to the first that is not valid BGZF, and add to totals. Returns 0,
- * or -1 after an error. */
-int pz_inflate_bgzf(pz_source *src, FILE *fout, int32_t threads, pz_totals *totals);
+/* Decompress BGZF, MiGz and mgzip members with threads, up to the first whose size is wrong or too large, and add
+ * to totals. Returns 0, or -1 after an error. */
+int pz_inflate_sized(pz_source *src, FILE *fout, int32_t threads, pz_totals *totals);
 /* Compress data to BGZF members, using a raw deflate stream. out needs PZ_BGZF_SIZE bytes for each. Returns
  * their size. */
 size_t pz_deflate_bgzf(struct zng_stream_s *strm, const uint8_t *in, size_t len, uint8_t *out);

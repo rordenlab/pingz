@@ -1,4 +1,4 @@
-/* pz_bgzf.c -- BGZF, the blocked gzip files of genomics tools such as bgzip
+/* pz_bgzf.c -- BGZF, the blocked gzip files of genomics tools such as bgzip, and reading MiGz and mgzip
  * Copyright (C) 2026 pingz contributors
  * For conditions of distribution and use, see copyright notice in LICENSE.md
  */
@@ -9,6 +9,10 @@
  *     'B' 'C'  2 (uint16)  size - 1 (uint16)
  *
  * The last member is empty. Readers such as htslib expect no other header fields.
+ *
+ * MiGz and mgzip have a similar field with the size of the deflate data, for members of any size:
+ *
+ *     'M' 'Z'  4 (uint16)  size (uint32)
  */
 
 #include <stdlib.h>
@@ -21,8 +25,12 @@
 
 #define HEADER_SIZE 18
 #define TRAILER_SIZE 8
-/* Compressed and decompressed bytes in a job. Must hold at least one member. */
+/* Small members are joined to jobs with this many compressed and decompressed bytes */
 #define JOB_SIZE (512 * 1024)
+/* Larger members need too much memory. pz_inflate.c divides them. As deflate compresses by at most 1032, the
+ * stored length of a smaller one, which is modulo 2^32, is right. */
+#define MAX_MEMBER (UINT32_MAX / 1032)
+#define MAX_OUTPUT (4 * 1024 * 1024)
 
 /* ===========================================================================
  * Compression
@@ -79,8 +87,9 @@ void pz_write_bgzf_end(FILE *fout) {
  */
 
 typedef struct pz_bgzf_job_s {
-    uint8_t *in;            /* JOB_SIZE bytes, followed by as many for out */
+    uint8_t *in;            /* size bytes, followed by as many for out */
     uint8_t *out;
+    size_t size;
     size_t in_len;
     size_t out_len;
     size_t deflate_len;     /* in_len without headers and trailers */
@@ -97,20 +106,20 @@ typedef struct pz_bgzf_s {
     int damaged;
 } pz_bgzf;
 
-/* If the source starts with a whole BGZF member, return its size and get the length of its data. To not
- * trust a wrong size, another member or the end of the file must follow. Otherwise, returns 0. */
+/* If the source starts with a whole member whose header has its size, return that and get the length of its
+ * data. To not trust a wrong size, another member or the end of the file must follow. Otherwise, returns 0. */
 static size_t find_member(pz_source *src, size_t *out_len) {
     pz_header header;
 
     if (pz_fill(src, PZ_BGZF_SIZE + 2) || pz_read_header(src->next, src->avail, &header) != 0)
         return 0;
-    size_t size = header.member_size;
-    if (size < header.size + TRAILER_SIZE || size > src->avail)
+    size_t size = header.data_size ? header.size + header.data_size + TRAILER_SIZE : header.member_size;
+    if (size < header.size + TRAILER_SIZE || size > MAX_MEMBER || pz_fill(src, size + 2) || size > src->avail)
         return 0;
     if (src->avail > size && (src->avail - size < 2 || pz_get_le(src->next + size, 2) != 0x8b1f))
         return 0;
     *out_len = pz_get_le(src->next + size - 4, 4);
-    return *out_len <= PZ_BGZF_SIZE ? size : 0;
+    return *out_len <= MAX_OUTPUT ? size : 0;
 }
 
 static int read_members(void *arg, uint64_t number) {
@@ -120,15 +129,19 @@ static int read_members(void *arg, uint64_t number) {
     size_t total_out = 0;
     size_t size, out_len;
 
-    if (job->in == NULL) {
-        job->in = malloc(2 * JOB_SIZE);
-        if (job->in == NULL)
-            return pz_error("out of memory");
-        job->out = job->in + JOB_SIZE;
-    }
     job->in_len = 0;
-    while ((size = find_member(src, &out_len)) != 0 && job->in_len + size <= JOB_SIZE &&
-           total_out + out_len <= JOB_SIZE) {
+    while ((size = find_member(src, &out_len)) != 0) {
+        size_t need = size > out_len ? size : out_len;
+        if (job->in_len == 0 && need > job->size) {
+            free(job->in);
+            job->size = need > JOB_SIZE ? need : JOB_SIZE;
+            job->in = malloc(2 * job->size);
+            if (job->in == NULL)
+                return pz_error("out of memory");
+            job->out = job->in + job->size;
+        }
+        if (job->in_len + size > job->size || total_out + out_len > job->size)
+            break;
         memcpy(job->in + job->in_len, src->next, size);
         job->in_len += size;
         total_out += out_len;
@@ -158,7 +171,7 @@ static void inflate_job(zng_stream *strm, pz_bgzf_job *job) {
         strm->next_in = next + header.size;
         strm->avail_in = (uint32_t)(end - strm->next_in);
         strm->next_out = out;
-        strm->avail_out = (uint32_t)(JOB_SIZE - job->out_len);
+        strm->avail_out = (uint32_t)(job->size - job->out_len);
         int32_t err = zng_inflate(strm, Z_FINISH);
         size_t out_len = strm->total_out;
         uint32_t check = pz_checksum(PZ_GZIP, out, out_len);
@@ -208,7 +221,7 @@ static int write_members(void *arg, uint64_t number) {
     return pz_error("corrupt: %s", job->problem);
 }
 
-int pz_inflate_bgzf(pz_source *src, FILE *fout, int32_t threads, pz_totals *totals) {
+int pz_inflate_sized(pz_source *src, FILE *fout, int32_t threads, pz_totals *totals) {
     pz_bgzf state = {.src = src, .fout = fout, .totals = totals};
     pz_tasks tasks = {&state.ring, &state, src->file, read_members, inflate_thread, write_members};
     uint64_t num_jobs = 2 * (uint64_t)threads;

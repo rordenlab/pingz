@@ -29,6 +29,7 @@
 #define FLAG_RESERVED 0xe0
 #define BLOCKS_ID 0x5a50 /* "PZ" */
 #define BGZF_ID 0x4342 /* "BC" */
+#define MIGZ_ID 0x5a4d /* "MZ", also in mgzip */
 
 #define ZIP_LOCAL_SIZE 30       /* without the name and extra field */
 #define ZIP_ENCRYPTED 1
@@ -192,6 +193,8 @@ static void read_extra(const uint8_t *next, const uint8_t *end, pz_header *heade
                 header->block_size = pz_get_le(data + 5, 4);
             } else if (id == BGZF_ID && len == 2)
                 header->member_size = pz_get_le(data, 2) + 1;
+            else if (id == MIGZ_ID && len == 4)
+                header->data_size = pz_get_le(data, 4);
         } else if (id == ZIP64_ID) {
             header->zip64 = 1;
             /* Only has the lengths that do not fit in the header */

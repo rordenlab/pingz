@@ -42,6 +42,7 @@ struct pingz_file_s {
     pz_index index;         /* has no blocks if they could not be found */
     pz_cursor *cursor;      /* to decompress in order */
     uint64_t position;      /* in the original data. At 0, starts again. */
+    int sized;              /* the header of the last member had its size, as in BGZF and MiGz */
     int searched;           /* whether the blocks have been looked for */
 };
 
@@ -418,17 +419,27 @@ static int64_t read_blocks(pingz_file *file, uint8_t *out, size_t len, uint64_t 
  * Read any gzip file in order
  */
 
-/* After a member, start the next. Anything else that follows is ignored, as gzip does, but not in BGZF. */
+/* After a member, start the next. Anything else that follows is ignored, as gzip does, but not if the member has
+ * its size, as in pz_inflate. */
 static int next_member(pingz_file *file) {
     pz_cursor *cursor = file->cursor;
     zng_stream *strm = &cursor->strm;
-    int err = strm->avail_in < 2 ? fill(file, cursor) : PINGZ_OK;
+    pz_header header;
+    int err = strm->avail_in < 1024 ? fill(file, cursor) : PINGZ_OK; /* most headers fit */
 
     if (!err && strm->avail_in >= 2 && pz_get_le(strm->next_in, 2) == 0x8b1f) {
+        file->sized = pz_read_header(strm->next_in, strm->avail_in, &header) == 0 &&
+                      (header.member_size || header.data_size);
         zng_inflateReset(strm);
         cursor->stream_end = 0;
-    } else if (!err && file->gap && pz_has_data(strm->next_in, strm->avail_in))
-        err = PINGZ_DATA_ERROR;
+        return PINGZ_OK;
+    }
+    while (!err && file->sized && strm->avail_in) { /* padding can be longer than the buffer */
+        if (pz_has_data(strm->next_in, strm->avail_in))
+            return PINGZ_DATA_ERROR;
+        strm->avail_in = 0;
+        err = fill(file, cursor);
+    }
     return err;
 }
 
@@ -498,7 +509,7 @@ int pingz_read_file(const char *path, void **data, size_t *len, size_t max_len, 
     allocate_output(src.file, &output);
     rewind(src.file);
     src.output = &output;
-    src.buf = src.next = malloc(PZ_BUF_SIZE);
+    src.buf = src.next = malloc(src.size = PZ_BUF_SIZE);
     if (src.buf == NULL || output.data == NULL)
         err = PINGZ_MEMORY_ERROR;
     else if (pz_fill(&src, PZ_BUF_SIZE / 2) != 0)
@@ -561,6 +572,7 @@ int pingz_open(pingz_file **result, const char *path, int threads) {
     file->header_size = (uint32_t)header.size;
     file->first_block = header.first_block;
     file->block_size = header.first_block ? header.block_size : 0;
+    file->sized = header.member_size || header.data_size;
     if (header.member_size) {
         file->gap = TRAILER_SIZE + BGZF_HEADER_SIZE;
         if (header.member_size > file->gap && header.member_size <= file->cursor->strm.avail_in) /* so that reading a header is fast */

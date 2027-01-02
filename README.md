@@ -8,6 +8,7 @@
 - **Parallel decompression.** In ordinary gzip files each block depends on the one before it, so most tools decompress with one thread. With 3 or more threads, `pingz` searches such files for blocks, and decompresses them before it knows the data they refer to. This needs more memory: about 55 MB with 4 threads, and 120 MB with 14, or up to twice that for data that compresses very well. By default, `pingz` writes independent blocks, which threads decompress much faster and with less memory. This makes files about 0.2% larger; `--dependent` avoids that, but those files decompress more slowly.
 - **Random access.** `--index` writes a small index, so that [indexed_gzip][indexed_gzip] and [rapidgzip][rapidgzip] can read any part of a file without decompressing what precedes it.
 - **Genomics files.** `--bgzf` writes BGZF, the blocked gzip of [bgzip][htslib] and samtools. `pingz` also decompresses BGZF files in parallel; those with another suffix, such as `.bam`, need `-dc`.
+- **Files from [MiGz][migz] and [mgzip][mgzip].** These store the compressed size of each block, so 2 threads are enough to decompress them in parallel. From the first block over 4 MiB, files are decompressed like ordinary gzip files. This includes most from `mgzip`, as its default is 100 MB.
 - **Brain images.** In [NIfTI][nifti] images over 1 MiB, blocks start at volumes or slices, so a reader with an index decompresses little more than the volume it needs.
 - **Like `pigz` or like `gzip`.** A second program, [`gingz`](#gingz), does the same with the options and defaults of `gzip`.
 - **Program and library.** `pingz` is a command-line program, and also a [library](#library) for C and C++ that other projects can embed. It reads any part of a file, or compresses data from memory, without starting another program.
@@ -59,7 +60,7 @@ pingz -dc folder.tar.gz | tar xf -
 | `-R`, `--rsyncable` | The content decides where blocks end, so a small change usually affects one or two blocks. `-b` is the largest size, and about two thirds of it the average; at 32, blocks stay fixed. Files are about 1.3% larger than without `-R`, or no larger with `--dependent`, and compression is about as fast. `pigz` marks smaller pieces, which takes more time |
 | `-p` | Also applies to `-d`. Defaults to the available CPUs, taking CPU affinity (for example, from `taskset` or Slurm) and visible cgroup v2 CPU quotas into account on Linux |
 | `-Kc`, `-zc` | Only one file, as no program could read all of the output |
-| `-d` | Keeps a gzip file followed by `.Z` data or a damaged member, a BGZF file followed by anything else than gzip data or zeros, a zlib file followed by any data, and a zip entry followed by unexpected data. `pigz` ignores what follows and removes the file |
+| `-d` | Keeps a gzip file followed by `.Z` data or a damaged member, a BGZF, MiGz or mgzip file followed by anything else than gzip data or zeros, a zlib file followed by any data, and a zip entry followed by unexpected data. `pigz` ignores what follows and removes the file |
 | `-ltv` | Shows no zip comments, and one total for a file with several gzip members |
 | `-11` | Same as `-9`, as there is no zopfli. `-F`, `-I`, `-J` and `-O` have no effect |
 
@@ -82,7 +83,7 @@ image = indexed_gzip.IndexedGzipFile("scan.nii.gz", index_file="scan.nii.gzidx")
 | Exit status | 1 after an error or a warning, 64 for wrong options | 1 after an error or for wrong options, 2 after a warning |
 | Long options | In full, as in `--suffix .x` | Also `--suffix=.x`, and shortened, as in `--decomp` |
 | Options from the environment | Any, in `GZIP` and `PIGZ` | Only `-1` to `-9`, `--fast`, `--best`, `--rsyncable` and `--synchronous`, in `GZIP` |
-| Data after the end that is not gzip | Ignored, or a warning with `-v` | A warning |
+| Data after the end that is not gzip | Ignored, or a warning with `-v` | A warning. In both, an error in BGZF, MiGz and mgzip files |
 | `-q` | Hides all messages | Hides warnings |
 | `-v` | Shows the names of input and output | Also shows how much smaller the file became |
 | Known suffixes | Also `.bgz`, `.zip` and `.zz` | Those of `gzip`, in upper or lower case, and that of `-S`, `-K` or `-z` |
@@ -141,9 +142,9 @@ ctest --test-dir build-wasm
 
 | Tool | Language | Parallel compression | Parallel decompression | Random access |
 |------|----------|----------------------|------------------------|---------------|
-| `pingz` | C | Yes | Files from `pingz`, and BGZF; almost any other gzip, zip or zlib file with 3 or more threads | With the library, or an index for other tools |
+| `pingz` | C | Yes | Files from `pingz` and MiGz, BGZF, and `mgzip` with blocks up to 4 MiB; almost any other gzip, zip or zlib file with 3 or more threads | With the library, or an index for other tools |
 | [pigz][pigz] | C | Yes | No | No |
-| [gzip-ng][gzip-ng] | C | Yes, with `-p` or `-b` | Files with independent blocks, and BGZF | No |
+| [gzip-ng][gzip-ng] | C | Yes, with `-p` or `-b` | Files with independent blocks, BGZF, MiGz and `mgzip` | No |
 | [pgz][pgz] | Rust | Yes | Cannot decompress | No |
 | [pgzip][pgzip] | Go library | Yes | No, but reads ahead | No |
 | [rapidgzip][rapidgzip] | C++, Python | Yes, as BGZF | Almost any gzip file | Yes |
@@ -220,7 +221,7 @@ To repeat the compression tests of ordinary gzip, run `python3 bench/bench.py bu
 - [pgzip][pgzip]: parallel gzip for Go
 - [pgz][pgz]: parallel gzip in Rust
 - [htslib][htslib]: `bgzip` and the library for genomics files that defines BGZF
-- [MiGz][migz]: parallel gzip for Java, which stores the compressed size of each block. `pingz` reads its files as ordinary gzip
+- [MiGz][migz]: parallel gzip for Java, which stores the compressed size of each block
 - [mgzip][mgzip]: parallel gzip for Python, which stores the size of each block in the same way as MiGz
 - [libdeflate][libdeflate]: very fast gzip compression and decompression with one thread
 - [zstd][zstd]: a newer compression format

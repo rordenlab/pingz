@@ -340,7 +340,7 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
 
     if (settings->decompress || settings->list) {
         src.file = fin;
-        src.buf = src.next = malloc(PZ_BUF_SIZE);
+        src.buf = src.next = malloc(src.size = PZ_BUF_SIZE);
         if (src.buf == NULL)
             return pz_error("out of memory");
         status = pz_fill(&src, PZ_BUF_SIZE / 2);
