@@ -59,7 +59,7 @@ foreach(name empty byte blocks)
 endforeach()
 
 # Output must not depend on the number of threads. With -R, blocks can only be cut short if they are over 32K.
-foreach(mode "" --dependent "-R;--dependent;-b;64")
+foreach(mode "" --dependent "-R;-b;64" "-R;--dependent;-b;64")
     set(options -b 32 ${mode})
     run(ok blocks serial.gz ${PINGZ} ${options} -p 1)
     run(ok serial.gz blocks.out ${PINGZ} -d -p 8)
@@ -69,6 +69,18 @@ foreach(mode "" --dependent "-R;--dependent;-b;64")
         same(serial.gz threads.gz)
     endforeach()
 endforeach()
+
+# With -R, a change at the start must not affect the end, except for the 8 bytes of the trailer
+file(WRITE ${WORK}/changed "x${text}")
+foreach(name blocks changed)
+    run(ok ${name} ${name}.gz ${PINGZ} -R -b 64)
+    file(SIZE ${WORK}/${name}.gz size)
+    math(EXPR offset "${size} - 500000")
+    file(READ ${WORK}/${name}.gz ${name}_end OFFSET ${offset} LIMIT 499992 HEX)
+endforeach()
+if(NOT blocks_end STREQUAL changed_end)
+    message(SEND_ERROR "-R: the output after a change differs")
+endif()
 
 # Without independent blocks, threads search for the start of a deflate block and decompress without knowing what it
 # refers to. The second member is stored and contains blocks that must not be used.

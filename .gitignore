@@ -1,2 +1,6 @@
 build*/
 bench/exe/
+
+# Local scratch: plans, notes, throwaway files. Never checked in.
+/scratch/
+audit_*.md

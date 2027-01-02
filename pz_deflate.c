@@ -9,6 +9,9 @@
  * Independent blocks use no history, and each but the last ends with two empty stored blocks. The
  * resulting bytes 00 00 FF FF 00 00 00 FF FF (as written by pigz -i) let a reader find the blocks.
  * Otherwise each block is primed with the 32K before it, which compresses slightly better.
+ *
+ * With rsyncable, the content decides where blocks end, so that a change in the input only affects the output
+ * nearby. Doing that with whole blocks, without flushing in between as pigz does, is an idea from gzip-ng.
  */
 
 #include <stdlib.h>
@@ -19,11 +22,7 @@
 #include "pz.h"
 #include "pz_ring.h"
 
-/* With rsyncable, deflate blocks end where a rolling hash of the last 12 bytes has this value, which is
- * every 4096 bytes on average. A change in the input then only affects the output nearby. The hash and
- * its constants are those of pigz. */
-#define RSYNC_MASK 0xfffu
-#define RSYNC_HIT 0x7ffu
+#define HASH_GROUP 128          /* positions that find_cut compares at once, a multiple of 4 */
 
 typedef struct pz_job_s {
     uint8_t *history;       /* PZ_WINDOW_SIZE bytes of preceding input, followed by the block */
@@ -57,28 +56,38 @@ static int init_stream(zng_stream *strm, const pz_options *opts) {
     return zng_deflateInit2(strm, opts->level, Z_DEFLATED, -MAX_WBITS, 8, opts->strategy) == Z_OK;
 }
 
-/* Return the length of the data up to and including the next hash hit, or len if there is none */
-static size_t next_hit(const uint8_t *data, size_t len) {
-    uint32_t hash = RSYNC_HIT;
-
-    for (size_t i = 0; i < len; i++) {
-        hash = ((hash << 1) ^ data[i]) & RSYNC_MASK;
-        if (hash == RSYNC_HIT)
-            return i + 1;
-    }
-    return len;
+/* Depends on 8 bytes. Simple enough for the compiler to compute several at once. */
+static uint32_t hash_bytes(const uint8_t *data) {
+    uint32_t low, high;
+    memcpy(&low, data, 4);
+    memcpy(&high, data + 4, 4);
+    return (low + high * 0x85ebca77u) * 0x9e3779b1u;
 }
 
-/* Return the end of the last whole piece in a block, or its length if that leaves too little history */
-static size_t last_hit(const uint8_t *data, size_t len) {
-    size_t end = 0;
+/* Return where to end a block with rsyncable: after the 8 bytes with the largest hash, but not in the first
+ * quarter. If data is inserted or removed, the blocks after it soon end at the same bytes as before. Unlike
+ * the first hash with a certain value, as used by pigz and gzip-ng, there always is a largest one. */
+static size_t find_cut(const uint8_t *data, size_t len) {
+    size_t min_len = len / 4 < PZ_WINDOW_SIZE ? PZ_WINDOW_SIZE : len / 4; /* the next block can need a window */
+    size_t cut = len;
+    uint32_t max = 0;
 
-    for (;;) {
-        size_t piece = next_hit(data + end, len - end);
-        if (end + piece == len)
-            return end < PZ_WINDOW_SIZE ? len : end;
-        end += piece;
+    for (size_t i = min_len; i + HASH_GROUP <= len; i += HASH_GROUP) {
+        uint32_t group_max = 0;
+        for (size_t j = 0; j < 4; j++) /* only every 4th position can be computed at once */
+            for (size_t k = j; k < HASH_GROUP; k += 4) {
+                uint32_t hash = hash_bytes(data + i + k - 8);
+                group_max = hash > group_max ? hash : group_max;
+            }
+        if (group_max >= max) { /* if equal, prefer a longer block */
+            max = group_max;
+            cut = i;
+        }
     }
+    if (cut < len) /* find the last of them in the group */
+        for (cut += HASH_GROUP - 1; hash_bytes(data + cut - 8) != max; cut--)
+            ;
+    return cut;
 }
 
 static size_t read_input(pz_deflater *state, uint8_t *dest, size_t len) {
@@ -129,7 +138,7 @@ static int read_job(pz_deflater *state, pz_job *job, const pz_job *previous) {
     if (previous == NULL && state->first_block && state->first_block < job->read_len)
         job->in_len = state->first_block;
     if (state->opts->rsyncable && job->read_len == block_size)
-        job->in_len = last_hit(job->in, job->read_len);
+        job->in_len = find_cut(job->in, job->read_len);
     return 0;
 }
 
@@ -154,16 +163,7 @@ static int compress_job(const pz_deflater *state, zng_stream *strm, pz_job *job,
     strm->next_in = job->in;
     strm->next_out = job->out;
     strm->avail_out = (uint32_t)(state->out_size - sizeof(empty_block));
-    size_t left = job->in_len;
-    if (state->opts->rsyncable) {
-        size_t piece;
-        while ((piece = next_hit(strm->next_in, left)) < left) {
-            strm->avail_in = (uint32_t)piece;
-            zng_deflate(strm, Z_SYNC_FLUSH);
-            left -= piece;
-        }
-    }
-    strm->avail_in = (uint32_t)left;
+    strm->avail_in = (uint32_t)job->in_len;
     int32_t err = zng_deflate(strm, job->last ? Z_FINISH : Z_SYNC_FLUSH);
     if (err != (job->last ? Z_STREAM_END : Z_OK) || strm->avail_in != 0 || strm->avail_out == 0)
         return pz_error("internal error: compressed block is too large");
@@ -297,13 +297,10 @@ int pz_deflate(FILE *fin, FILE *fout, const pz_options *opts) {
     state.jobs = calloc((size_t)state.num_jobs, sizeof(*state.jobs));
     if (state.jobs == NULL)
         return pz_error("out of memory");
-    /* deflateBound does not count the marker that ends a flushed block. Flushing at every hash hit adds
-     * 10 bytes or less to each piece, and pieces have at least 5 bytes. */
+    /* deflateBound does not count the marker that ends a flushed block */
     state.out_size = zng_deflateBound(NULL, opts->block_size) + 32;
     if (opts->bgzf)
         state.out_size = opts->block_size / PZ_BGZF_BLOCK * PZ_BGZF_SIZE;
-    if (opts->rsyncable)
-        state.out_size += 2 * (size_t)opts->block_size;
 
     pz_tasks tasks = {&state.ring, &state, fin, read_next, compress_thread, write_job};
     status = opts->threads > 1 ? pz_ring_run(&tasks, state.num_jobs, opts->threads) : deflate_serial(&state);

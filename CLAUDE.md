@@ -26,3 +26,4 @@ Parallel gzip in C11 on the native zlib-ng API (`zng_*`). See README.md for usag
 - Never patch or vendor zlib-ng. No other compression library.
 - Run ASan, UBSan and TSan after changing threads or parsing.
 - Compare speed with `bench/bench.py` at equal size, not equal level.
+- After changing how blocks are joined (`adapt`, `read_segment`), also time files whose blocks change in length or compressibility, and many small members. `bench.py` has none of these.

@@ -42,7 +42,7 @@ static void show_help(void) {
            "Compress files in place, adding the suffix .gz, or stdin to stdout. Most options are those of pigz.\n\n"
            "  -0 to -9, --fast, --best : compression level (default 6)\n"
            "  -A, --alias name     : name to store in a zip file for stdin or with -n (default -)\n"
-           "  -b, --blocksize n    : block size in KiB (default 1024, or 128 with --dependent).\n"
+           "  -b, --blocksize n    : block size in KiB (default 1024, 256 with -R, or 128 with --dependent).\n"
            "                         By default, blocks in NIfTI images hold whole volumes or slices\n"
            "      --bgzf           : write BGZF, the blocked gzip of bgzip and samtools\n"
            "  -c, --stdout         : write to standard output, keep files\n"
@@ -330,7 +330,7 @@ int main(int argc, char **argv) {
         }
     }
     if (deflate->block_size == 0) {
-        deflate->block_size = (deflate->independent ? 1024 : 128) * 1024;
+        deflate->block_size = (deflate->rsyncable ? 256 : deflate->independent ? 1024 : 128) * 1024;
         deflate->fit_images = deflate->independent && !deflate->rsyncable;
     }
     if (deflate->threads == 0) {

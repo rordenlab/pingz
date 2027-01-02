@@ -52,7 +52,8 @@ pingz -dc folder.tar.gz | tar xf -
 | `--dependent` | New: each block needs the one before it, as `pigz` writes by default. Files are about 0.2% smaller, but decompress more slowly |
 | `--bgzf` | New: write BGZF, in independent blocks of 64 KiB. Files are about 4% larger. Stores no name or time, and cannot be combined with `-b`, `-C`, `-R`, `-K`, `-z` or `--dependent` |
 | `--index[=file]` | New: also write an index to a separate file: `.gzidx` for `indexed_gzip` and `rapidgzip`, or with `--bgzf` a `.gzi` for `bgzip` and samtools. Cannot be combined with `--dependent`, `-K` or `-z` |
-| `-b` | Default is 1024 KiB, or 128 with `--dependent`. Independent blocks over 8192 KiB are decompressed by one thread. Setting it, `-R`, `--dependent` or `--bgzf` turns off the NIfTI layout |
+| `-b` | Default is 1024 KiB, 256 with `-R`, or 128 with `--dependent`. Independent blocks over 8192 KiB are decompressed by one thread. Setting it, `-R`, `--dependent` or `--bgzf` turns off the NIfTI layout |
+| `-R`, `--rsyncable` | The content decides where blocks end, so a small change usually affects one or two blocks. `-b` is the largest size, and about two thirds of it the average; at 32, blocks stay fixed. Files are about 1.3% larger than without `-R`, or no larger with `--dependent`, and compression is about as fast. `pigz` marks smaller pieces, which takes more time |
 | `-p` | Also applies to `-d`. Defaults to the available CPUs, taking CPU affinity (for example, from `taskset` or Slurm) and visible cgroup v2 CPU quotas into account on Linux |
 | `-Kc`, `-zc` | Only one file, as no program could read all of the output |
 | `-d` | Keeps a gzip file followed by `.Z` data or a damaged member, a BGZF file followed by anything else than gzip data or zeros, a zlib file followed by any data, and a zip entry followed by unexpected data. `pigz` ignores what follows and removes the file |
@@ -95,7 +96,7 @@ if (pingz_read_file("any.gz", &data, &length, max_length, 0) == PINGZ_OK) {
 }
 ```
 
-`pingz_read_at` returns the number of bytes read, or a negative error. In files from `pingz` and BGZF files it only decompresses the blocks it needs. The first read beyond the header finds these blocks with the index from `--index`, or else by reading the compressed file once. BGZF files need no index, as each block stores its size. Other gzip files are decompressed from the start with one thread, so later volumes take longer; `pingz_read_file` can use several. Reading blocks does not verify the checksum of the file; `pingz_read_file` does.
+`pingz_read_at` returns the number of bytes read, or a negative error. In BGZF files, and files from `pingz` with independent blocks, it only decompresses the blocks it needs. The first read beyond the header finds these blocks with the index from `--index`, or else by reading the compressed file once. Files made with `-R` need the index for this. BGZF files need no index, as each block stores its size. All other files are decompressed from the start with one thread, so later volumes take longer; `pingz_read_file` can use several. Reading blocks does not verify the checksum of the file; `pingz_read_file` does.
 
 `pingz_write` compresses a header and an image from memory to a file. It cannot write BGZF. See [pingz.h](pingz.h).
 
@@ -117,6 +118,7 @@ ctest --test-dir build-wasm
 |------|----------|----------------------|------------------------|---------------|
 | `pingz` | C | Yes | Files from `pingz`, and BGZF; almost any other gzip, zip or zlib file with 3 or more threads | With the library, or an index for other tools |
 | [pigz][pigz] | C | Yes | No | No |
+| [gzip-ng][gzip-ng] | C | Yes, with `-p` or `-b` | Files with independent blocks, and BGZF | No |
 | [pgz][pgz] | Rust | Yes | Cannot decompress | No |
 | [pgzip][pgzip] | Go library | Yes | No, but reads ahead | No |
 | [rapidgzip][rapidgzip] | C++, Python | Yes, as BGZF | Almost any gzip file | Yes |
@@ -138,7 +140,7 @@ All tools decompress the same three files: one from `pingz -6`, with independent
 
 ![Speed of decompressing an indexed gzip file by number of threads](bench/decode-indexed.png)
 
-Only `pingz` and `rapidgzip` decompress this file with several threads.
+Of these tools, only `pingz` and `rapidgzip` decompress this file with several threads.
 
 ![Speed of decompressing a BGZF file by number of threads](bench/decode-bgzip.png)
 
@@ -187,6 +189,7 @@ To repeat the compression tests of ordinary gzip, run `python3 bench/bench.py bu
 
 - [pigz][pigz]: the parallel gzip whose options `pingz` follows
 - [zlib-ng][zlib-ng]: the compression library
+- [gzip-ng][gzip-ng]: a replacement for `gzip` that can use several threads, from the zlib-ng project. The ideas to end blocks by content for `-R`, and to join small blocks when decompressing, come from it
 - [rapidgzip][rapidgzip]: parallel decompression and random access for almost any gzip file
 - [indexed_gzip][indexed_gzip]: random access to gzip files in Python
 - [pgzip][pgzip]: parallel gzip for Go
@@ -202,6 +205,7 @@ To repeat the compression tests of ordinary gzip, run `python3 bench/bench.py bu
 
 [pigz]: https://github.com/madler/pigz
 [zlib-ng]: https://github.com/zlib-ng/zlib-ng
+[gzip-ng]: https://github.com/zlib-ng/gzip-ng
 [rapidgzip]: https://github.com/mxmlnkn/rapidgzip
 [indexed_gzip]: https://github.com/pauldmccarthy/indexed_gzip
 [pgzip]: https://github.com/klauspost/pgzip

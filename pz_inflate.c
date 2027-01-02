@@ -6,10 +6,10 @@
 /* One thread reads the file and cuts it into segments, workers decompress them, and the calling thread
  * writes them in order.
  *
- * If there are independent blocks, cuts are made after the marker between them (see pz_deflate.c). Other
- * files are cut into chunks of equal size, and a worker searches its chunk for the start of a deflate
- * block, which can be at any bit. The worker before it continues up to that block, using a copy of the
- * start of the next chunk.
+ * If there are independent blocks, cuts are made after a marker between them (see pz_deflate.c), and small
+ * blocks stay together. Other files are cut into chunks of equal size, and a worker searches its chunk for
+ * the start of a deflate block, which can be at any bit. The worker before it continues up to that block,
+ * using a copy of the start of the next chunk.
  *
  * Both markers and block starts can also occur in other data, so they are only a guess. Each segment
  * therefore gets a link from the one before it, which tells where that ended, and has the 32K of output
@@ -31,9 +31,14 @@
 #include "pz.h"
 #include "pz_ring.h"
 
-/* A marker is only searched for after this much input, as tiny segments would be slow. Deflate compresses
- * by at most 1032, so this much always decompresses to less than MAX_SEGMENT. */
+/* A segment only ends after this much input, as tiny segments would be slow. Deflate compresses by at most
+ * 1032, so this much always decompresses to less than MAX_SEGMENT. */
 #define MIN_SEGMENT (MAX_SEGMENT / 1032)
+/* Many small segments are slow too, as threads wait for each other. So small blocks are joined, which is an idea
+ * from gzip-ng, up to this much input, or about this much output. The latter assumes that blocks are as long
+ * as those before. How well they compress says less, as that can change suddenly. */
+#define JOINED_INPUT (64 * 1024)
+#define JOINED_OUTPUT (1024 * 1024)
 /* How much of a member is searched for a marker before giving up on using threads, if there are too few to
  * search for blocks */
 #define MAX_SEARCH (2 * 1024 * 1024)
@@ -78,6 +83,7 @@ typedef struct pz_segment_s {
     size_t in_len;
     size_t overlap;         /* bytes after in_len that are also the start of the next segment */
     size_t out_len;
+    uint64_t num_blocks;    /* the number of markers in it, if they are searched for */
     size_t guessed;         /* bytes of output that can come from the made-up windows */
     uint64_t start;         /* the bits of input between which it was decompressed */
     uint64_t end;
@@ -100,8 +106,10 @@ typedef struct pz_inflater_s {
     uint8_t window2[PZ_WINDOW_SIZE];
     int search;             /* cut into chunks, and search them for blocks */
     uint16_t code_space[4096]; /* see make_code_space */
-    pz_mutex mutex;         /* protects misses */
+    pz_mutex mutex;         /* protects misses and join */
     int misses;             /* chunks in a row that the calling thread had to decompress */
+    uint64_t join;          /* blocks to join in a segment */
+    int no_join;            /* do not join in this many segments, or if -1, until a member ends. Not shared. */
     pz_source file;         /* only used by the thread that reads, except for the format */
     uint8_t file_buf[PZ_BUF_SIZE];
     pz_thread reader;
@@ -269,16 +277,19 @@ static int at_next_start(const pz_inflater *inflater, zng_stream *probe, const p
  * Threads
  */
 
-/* Read up to and including the next marker. Returns 0, or -1 after an error. */
-static int read_segment(pz_source *file, pz_segment *segment) {
+/* Read one or more blocks, each up to and including a marker. Returns 0, or -1 after an error. */
+static int read_segment(pz_inflater *inflater, pz_segment *segment) {
+    pz_source *file = &inflater->file;
+
+    pz_mutex_lock(&inflater->mutex);
+    uint64_t join = inflater->join;
+    pz_mutex_unlock(&inflater->mutex);
     segment->in_len = 0;
+    segment->num_blocks = 0;
     for (;;) {
         if (pz_fill(file, PZ_BUF_SIZE / 2))
             return -1;
-        size_t skip = segment->in_len < MIN_SEGMENT ? MIN_SEGMENT - segment->in_len : 0;
-        const uint8_t *marker_end = NULL;
-        if (skip < file->avail)
-            marker_end = pz_find_marker(file->next + skip, file->avail - skip);
+        const uint8_t *marker_end = pz_find_marker(file->next, file->avail);
         size_t len = file->avail;
         if (marker_end != NULL)
             len = (size_t)(marker_end - file->next);
@@ -292,7 +303,9 @@ static int read_segment(pz_source *file, pz_segment *segment) {
         segment->in_len += len;
         file->next += len;
         file->avail -= len;
-        if (marker_end != NULL || file->avail == 0 || segment->in_len >= MAX_SEGMENT)
+        segment->num_blocks += marker_end != NULL;
+        int enough = segment->in_len >= JOINED_INPUT || (segment->num_blocks >= join && segment->in_len >= MIN_SEGMENT);
+        if ((marker_end != NULL && enough) || segment->in_len >= MAX_SEGMENT)
             return 0;
     }
 }
@@ -332,7 +345,7 @@ static pz_thread_ret PZ_THREAD_CALL read_thread(void *arg) {
 
     for (uint64_t number = 0; pz_ring_wait_free(ring, number); number++) {
         pz_segment *segment = get_segment(inflater, number);
-        if (inflater->search ? read_chunk(inflater, number) : read_segment(&inflater->file, segment))
+        if (inflater->search ? read_chunk(inflater, number) : read_segment(inflater, segment))
             pz_ring_fail(ring);
         else if (segment->in_len == 0)
             break;
@@ -481,10 +494,23 @@ static int inflate_again(pz_inflater *inflater, pz_worker *worker, pz_segment *s
     return 1;
 }
 
-/* Count a chunk that could not be used, or start again at 0 */
-static void set_misses(pz_inflater *inflater, int usable) {
+/* Adapt to the last segment: count misses in a row, and choose how many blocks to join */
+static void adapt(pz_inflater *inflater, const pz_segment *segment, int usable) {
     pz_mutex_lock(&inflater->mutex);
     inflater->misses = usable ? 0 : inflater->misses + 1;
+    if (!usable)
+        inflater->no_join = -1; /* the calling thread decompresses such segments, so large ones cost more */
+    else if (segment->stream_end)
+        inflater->no_join = 16; /* more small members may follow, and a worker stops at the end of the first */
+    else if (inflater->no_join > 0)
+        inflater->no_join--;
+    inflater->join = 1;
+    if (!inflater->no_join && segment->out_len) {
+        inflater->join = segment->num_blocks * JOINED_OUTPUT / segment->out_len;
+        /* It ended at JOINED_INPUT. If blocks become longer, this many could exceed MAX_SEGMENT. */
+        if (segment->in_len >= JOINED_INPUT && inflater->join > segment->num_blocks * (MAX_SEGMENT / JOINED_OUTPUT))
+            inflater->join = segment->num_blocks;
+    }
     pz_mutex_unlock(&inflater->mutex);
 }
 
@@ -651,6 +677,7 @@ static void start_threads(pz_source *src, int32_t threads, int search, int at_st
     for (size_t i = 0; i < (num_segments + 1) * 256; i++)
         inflater->segments[i / 256].link.table[i % 256] = (uint8_t)i;
     inflater->search = search;
+    inflater->join = 1;
     inflater->segments[0].link.good = at_start;
     pz_ring_link(&inflater->ring);
     memcpy(inflater->file.buf, src->next, src->avail);
@@ -827,7 +854,7 @@ static int inflate_member(pz_source *src, FILE *fout, int32_t threads, zng_strea
             if (src->inflater != NULL) {
                 segment = next_segment(src, strm_active ? strm : NULL);
                 int usable = segment != NULL && segment->usable && segment->link.good;
-                set_misses(src->inflater, usable);
+                adapt(src->inflater, segment, usable);
                 if (usable) {
                     uint32_t check = segment->check;
                     if (src->format != src->inflater->file.format) /* zip or zlib after a gzip member */

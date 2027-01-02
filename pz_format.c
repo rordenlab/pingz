@@ -293,9 +293,9 @@ void pz_write_trailer(FILE *fout, const pz_header *header, size_t header_size, c
     }
 }
 
-const uint8_t *pz_find_marker(const uint8_t *data, size_t len) {
-    static const uint8_t marker[PZ_MARKER_SIZE] = {0, 0, 0xff, 0xff, 0, 0, 0, 0xff, 0xff};
+static const uint8_t marker[PZ_MARKER_SIZE] = {0, 0, 0xff, 0xff, 0, 0, 0, 0xff, 0xff};
 
+static const uint8_t *find_marker_bytewise(const uint8_t *data, size_t len) {
     /* Look for the last byte first, as memchr is much faster than a loop */
     for (size_t i = PZ_MARKER_SIZE - 1; i < len; i++) {
         const uint8_t *last = memchr(data + i, 0xff, len - i);
@@ -306,6 +306,29 @@ const uint8_t *pz_find_marker(const uint8_t *data, size_t len) {
             return last + 1;
     }
     return NULL;
+}
+
+/* Of the first four words of a marker, one is at offset 3 plus a multiple of 4 from data. So the words of a
+ * group include one of each marker that starts in its MARKER_GROUP bytes. The compiler can compare several words
+ * at once, which is faster than memchr, as one in 256 bytes is 0xff. Groups of 64 bytes are slower. */
+#define MARKER_GROUP 128
+const uint8_t *pz_find_marker(const uint8_t *data, size_t len) {
+    uint32_t words[4];
+
+    for (int k = 0; k < 4; k++)
+        memcpy(&words[k], marker + k, 4);
+    for (; len >= MARKER_GROUP + PZ_MARKER_SIZE - 1; data += MARKER_GROUP, len -= MARKER_GROUP) {
+        uint32_t found = 0;
+        for (size_t k = 3; k < 3 + MARKER_GROUP; k += 4) {
+            uint32_t word;
+            memcpy(&word, data + k, 4);
+            found |= (word == words[0]) | (word == words[1]) | (word == words[2]) | (word == words[3]);
+        }
+        const uint8_t *end = found ? find_marker_bytewise(data, MARKER_GROUP + PZ_MARKER_SIZE - 1) : NULL;
+        if (end != NULL)
+            return end;
+    }
+    return find_marker_bytewise(data, len);
 }
 
 int pz_has_data(const uint8_t *data, size_t len) {

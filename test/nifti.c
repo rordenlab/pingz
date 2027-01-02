@@ -1,4 +1,4 @@
-/* nifti.c -- check the block layout of NIfTI images
+/* nifti.c -- check the block layout of NIfTI images, and the search for markers
  * Copyright (C) 2026 pingz contributors
  * For conditions of distribution and use, see copyright notice in LICENSE.md
  */
@@ -50,6 +50,21 @@ static void check(const char *name, int bits, double offset, const int64_t dims[
     }
 }
 
+/* A missed marker would only make decompression slower */
+static void check_markers(void) {
+    uint8_t data[400];
+
+    for (size_t start = 0; start + PZ_MARKER_SIZE <= sizeof(data); start++) {
+        memset(data, 0xff, sizeof(data));
+        memcpy(data + start, "\0\0\377\377\0\0\0\377\377", PZ_MARKER_SIZE);
+        if (pz_find_marker(data, sizeof(data)) != data + start + PZ_MARKER_SIZE ||
+            pz_find_marker(data, start + PZ_MARKER_SIZE - 1) != NULL) {
+            fprintf(stderr, "marker at %u\n", (unsigned)start);
+            failures++;
+        }
+    }
+}
+
 int main(void) {
     const int64_t fmri[8] = {4, 64, 64, 36, 200, 0, 0, 0};
     const int64_t large_volumes[8] = {4, 90, 104, 72, 400, 1, 1, 1};
@@ -71,5 +86,6 @@ int main(void) {
     check("bitmap", 1, 352, fmri, 0);
     check("data inside the header", 16, 100, fmri, 0);
     check("data beyond the first block", 16, 1200000, fmri, 0);
+    check_markers();
     return failures != 0;
 }

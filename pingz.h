@@ -42,9 +42,10 @@ PINGZ_API int pingz_open(pingz_file **file, const char *path, int threads);
 /* Read len bytes of the original data, starting at offset. Returns the number of bytes read, which is only
  * less at the end of the data, or an error. Several threads may call this for the same file.
  *
- * In a file with independent blocks, this only decompresses the blocks it needs. The first call for data
- * after the first block finds the blocks: in BGZF from the size that each stores, and otherwise with the index
- * that pingz --index wrote to <path>idx, or else by reading the whole compressed file. The checksum is not
+ * In BGZF files, and files from pingz with independent blocks, this only decompresses the blocks it needs. The
+ * first call for data after the first block finds the blocks: in BGZF from the size that each stores, and
+ * otherwise with the index that pingz --index wrote to <path>idx, or else by reading the whole compressed file.
+ * Files from pingz -R need that index, as their header does not describe the blocks. The checksum is not
  * verified. Each call decompresses again, so read large parts.
  *
  * Any other file is decompressed in order by one thread, from the start if offset is before the end of the
