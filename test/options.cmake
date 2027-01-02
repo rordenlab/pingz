@@ -88,6 +88,11 @@ set(gzip_cases
     "2||-t tail.gz"
     "0||-l packed.gz"
     "0||-lN packed.gz"
+    "0||-lv packed.gz random.gz"
+    "1||-d stray.gz"
+    "2||-t zero_stray.gz"
+    "0|+one.gz -one|-19 one"
+    "1||-10 one"
 )
 
 function(prepare dir)
@@ -126,9 +131,19 @@ string(RANDOM LENGTH 262144 RANDOM_SEED 1 random)
 file(WRITE ${WORK}/random "${random}")
 execute_process(COMMAND ${PINGZ} -b 32 random WORKING_DIRECTORY ${WORK})
 execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/random.gz ${WORK}/original ${WORK}/original ${WORK}/original OUTPUT_FILE ${WORK}/inputs/tail.gz)
+configure_file(${WORK}/random.gz ${WORK}/inputs/random.gz COPYONLY)
+file(WRITE ${WORK}/byte "x")
+execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/original.gz ${WORK}/byte OUTPUT_FILE ${WORK}/inputs/stray.gz)
+# A time before those that gzip can store
+if(NOT WIN32)
+    file(WRITE ${WORK}/inputs/early "${content}")
+    execute_process(COMMAND touch -t 196001010000 ${WORK}/inputs/early)
+    list(APPEND gzip_cases "2|+early.gz -early|early" "0|+early.gz -early|-n early")
+endif()
 # More zeros than fit in the buffer, and then another member
 execute_process(COMMAND ${PINGZ} -dc ${CMAKE_CURRENT_LIST_DIR}/zeros.gz OUTPUT_FILE ${WORK}/zeros)
 execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/original.gz ${WORK}/zeros ${WORK}/original.gz OUTPUT_FILE ${WORK}/inputs/padded.gz)
+execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/original.gz ${WORK}/zeros ${WORK}/byte OUTPUT_FILE ${WORK}/inputs/zero_stray.gz)
 # In these, pigz ignores data and removes the file
 execute_process(COMMAND ${PINGZ} -zk original WORKING_DIRECTORY ${WORK})
 execute_process(COMMAND ${CMAKE_COMMAND} -E cat ${WORK}/original.zz ${WORK}/text OUTPUT_FILE ${WORK}/inputs/more.zz)

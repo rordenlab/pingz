@@ -30,6 +30,7 @@ const int pz_like_gzip = 0;
 
 const char *pz_input_name;
 int pz_verbosity = 1;
+static int ascii;
 
 static const struct {
     const char *name;
@@ -83,9 +84,10 @@ static void show_help(void) {
            "  -Y, --synchronous    : write output to permanent storage before removing the input\n"
            "  -z, --zlib           : write a zlib file, with the suffix .zz\n"
            "  --                   : treat all further arguments as files\n\n"
-           "-11 is the same as -9. -F, -I, -J and -O have no effect.\n",
+           "%s-F, -I, -J and -O have no effect.\n",
            PROGRAM, pz_like_gzip ? "gzip and pigz" : "pigz", pz_like_gzip ? ", but 1 to compress" : "",
-           pz_like_gzip ? "no warnings" : "no messages, even on error");
+           pz_like_gzip ? "no warnings" : "no messages, even on error",
+           pz_like_gzip ? "-a, " : "-11 is the same as -9. ");
 }
 
 int pz_error(const char *format, ...) {
@@ -144,7 +146,8 @@ static int32_t parse_level(const char **arg) {
     const char *start = *arg;
     int32_t level = *start - '0';
 
-    while ((*arg)[1] >= '0' && (*arg)[1] <= '9' && level < 100)
+    /* In gzip, -19 is -1 -9, but -10 is refused */
+    while ((*arg)[1] >= '0' && (*arg)[1] <= (pz_like_gzip ? '0' : '9') && level < 100)
         level = level * 10 + *++*arg - '0';
     if (level == 10 || level > 11)
         usage_error("only levels 0 to 9 and 11 are allowed", start);
@@ -159,7 +162,7 @@ static void set_option(pz_settings *settings, char letter) {
     char option[3] = {'-', letter, 0};
 
     switch (letter) {
-    case 'a': if (!pz_like_gzip) usage_error("invalid option", option); break; /* converts text on other systems */
+    case 'a': if (!pz_like_gzip) usage_error("invalid option", option); ascii = 1; break;
     case '1': case '9': settings->deflate.level = letter - '0'; break;
     case 'c': settings->to_stdout = 1; break;
     case 'd': settings->decompress = 1; break;
@@ -347,6 +350,8 @@ int main(int argc, char **argv) {
     if (pending)
         usage_error("missing parameter at the end of", "arguments");
 
+    if (ascii) /* converts text on other systems */
+        (void)pz_warn("warning: --ascii has no effect");
     pz_options *deflate = &settings.deflate;
     if (settings.list && pz_like_gzip) /* the size at the end of the file can be wrong */
         settings.decompress = settings.test = 1;
@@ -411,6 +416,8 @@ int main(int argc, char **argv) {
         status |= pz_process(argv[i], &settings);
     if (num_files == 0)
         status |= pz_process(NULL, &settings);
+    if (settings.list && pz_like_gzip && num_files > 1)
+        pz_list_totals();
     if (fclose(stdout) != 0 && status >= 0)
         status = pz_error("write error");
     return pz_like_gzip && status > 0 ? 2 : status != 0;

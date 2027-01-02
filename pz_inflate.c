@@ -1030,7 +1030,7 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
         status = pz_error("corrupt: damaged or unsupported header");
     else if (status == 0 && pass_through)
         status = copy(src, fout);
-    int more = status == 0 && src->avail > 0;
+    size_t left = src->avail;
     /* Look past padding, which can be longer than the buffer */
     while (status == 0 && src->avail > 0 && !pz_has_data(src->next, src->avail)) {
         src->avail = 0;
@@ -1039,13 +1039,13 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
     if (status == 0 && src->sized && pz_has_data(src->next, src->avail))
         /* These files usually have so many headers that this is more likely a damaged one. pigz ignores the rest. */
         status = pz_error("corrupt: damaged header, or other data after the last member");
-    else if (status == 0 && more && pz_verbosity > 1) {
-        pz_error("warning: trailing junk was ignored");
-        status = 1;
-    }
     if (status < 0 && src->inflater != NULL && !pz_ring_is_finished(&src->inflater->ring))
         pz_exit_if_stdin(src->file);
-    src->trailing = pz_has_data(src->next, src->avail); /* stop_threads can free it */
+    /* Before stop_threads, which can free it */
+    if (pz_has_data(src->next, src->avail))
+        src->trailing = left == 1 ? PZ_BYTE : PZ_JUNK;
+    else
+        src->trailing = left ? PZ_ZEROS : PZ_NOTHING;
     if (src->inflater != NULL)
         stop_threads(src->inflater, src);
     return status;

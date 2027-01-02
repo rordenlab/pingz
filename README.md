@@ -83,17 +83,20 @@ image = indexed_gzip.IndexedGzipFile("scan.nii.gz", index_file="scan.nii.gzidx")
 | Exit status | 1 after an error or a warning, 64 for wrong options | 1 after an error or for wrong options, 2 after a warning |
 | Long options | In full, as in `--suffix .x` | Also `--suffix=.x`, and shortened, as in `--decomp` |
 | Options from the environment | Any, in `GZIP` and `PIGZ` | Only `-1` to `-9`, `--fast`, `--best`, `--rsyncable` and `--synchronous`, in `GZIP` |
-| Data after the end that is not gzip | Ignored, or a warning with `-v` | A warning. In both, an error in BGZF, MiGz, mgzip and Python pgzip files |
-| `-q` | Hides all messages | Hides warnings |
+| Data after the end that is not gzip | Ignored, or a warning with `-v` | A warning, or an error if it is a single byte. In both, an error in BGZF, MiGz, mgzip and Python pgzip files |
+| `-q` | Hides all messages | Hides warnings, except that the output exists |
+| `-19`, `-11` | Refused, and the same as `-9` | The last digit counts: `-9` and `-1` |
+| `-a`, `--ascii` | Refused | Ignored, with a warning |
+| Times before 1970 or after 2106 | Not stored | Not stored, with a warning, except in BGZF, which never has a time |
 | `-v` | Shows the names of input and output | Also shows how much smaller the file became |
-| Known suffixes | Also `.bgz`, `.zip` and `.zz` | Those of `gzip`, in upper or lower case, and that of `-S`, `-K` or `-z` |
+| Known suffixes | Those of `gzip` except `.taz`, and `.bgz`, `.zip` and `.zz` | Those of `gzip`, in upper or lower case, and that of `-S`, `-K` or `-z` |
 | Files that already have one | Skipped if it is the one to add | Skipped for any, unless you use `-f` or `-c` |
 | Links and devices | Links only with `-c` or `-f`, no devices | Also links with `-t` and `-l`, and devices with `-c`, `-t` and `-l` |
-| `-l` | Reads the size at the end of the file, which is modulo 4 GiB | Decompresses the file to find the size |
+| `-l` | Reads the size at the end of the file, which is modulo 4 GiB | Decompresses the file to find the size, and prints totals for several files |
 | Files with other hard links | Compressed, but not removed | Skipped, unless you use `-f` |
 | `-` after `--` | A file with that name | Standard input |
 
-Links to `gingz` named `gunzip` and `zcat` decompress. Some differences from GNU gzip remain: compressed files are not the same byte for byte, error messages have other words, `-b` is the block size, so `-b 9` is refused, `-H` only uses Huffman coding, `-l` prints no totals, levels such as `-19` are refused, and files in the old `pack` format cannot be read.
+Links to `gingz` named `gunzip` and `zcat` decompress. Some differences from GNU gzip remain: compressed files are not the same byte for byte, error messages have other words, `-b` is the block size, so `-b 9` is refused, `-H` only uses Huffman coding, and files in the old `pack` format cannot be read.
 
 ## Library
 

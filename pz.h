@@ -102,7 +102,7 @@ typedef struct pz_source_s {
     pz_format format;       /* of the current member */
     int no_marker;          /* threads are of no use for what is in the buffer, see pz_inflate.c */
     int sized;              /* the header of the last member had its size */
-    int trailing;           /* set by pz_inflate if it ignored data after the last member, and not just zeros */
+    enum { PZ_NOTHING, PZ_ZEROS, PZ_JUNK, PZ_BYTE } trailing; /* what pz_inflate ignored after the last member */
     struct pz_inflater_s *inflater; /* if not NULL, its threads read the file */
 } pz_source;
 
@@ -156,8 +156,8 @@ int pz_deflate(FILE *fin, FILE *fout, const pz_options *opts);
  * it. Returns 0, or -1 after an error. */
 int pz_fill(pz_source *src, size_t need);
 /* Decompress all gzip members, or the first zip entry or zlib stream, to fout, or only check them if fout is
- * NULL. With pass_through, data that is not compressed is copied. Returns as pz_deflate, or 1 after a
- * warning, or 2 if a zip or zlib file has more data, so that it must be kept. */
+ * NULL. With pass_through, data that is not compressed is copied. Returns as pz_deflate, or 2 after a warning
+ * if a zip or zlib file has more data, so that it must be kept. */
 int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz_totals *totals);
 /* Write decompressed data with the given checksum to fout and src->output, if they are not NULL. Returns 0,
  * or -1 after an error. */
@@ -197,6 +197,8 @@ typedef struct pz_settings_s {
 /* Process a file or directory, or stdin if path is NULL. Returns 0, a negative number after an error, or a
  * positive one after a warning, so that results can be combined with |. */
 int pz_process(const char *path, const pz_settings *settings);
+/* Print the last line of a listing in the format of gzip */
+void pz_list_totals(void);
 /* Remove an unfinished output file. Safe to call from a signal handler. */
 void pz_remove_partial(void);
 /* After an error, exit if fin is stdin. A thread that waits for data from a pipe cannot be stopped. */

@@ -118,7 +118,7 @@ static void copy_metadata(int fd, const struct stat *from, uint32_t mtime) {
 }
 
 static int confirm_overwrite(const char *path) {
-    if (!isatty(fileno(stdin)) || pz_verbosity == 0)
+    if (!isatty(fileno(stdin)) || (pz_verbosity == 0 && !pz_like_gzip))
         return 0;
     fprintf(stderr, "%s exists -- overwrite (y/n)? ", path);
     int answer = getchar();
@@ -137,8 +137,10 @@ static int create_output(char *path, char *volatile *partial, const struct stat 
     if (lstat(path, &existing) == 0) {
         if (SAME_FILE(&existing, input))
             return pz_error("skipping: output would replace the input");
-        if (!force && !confirm_overwrite(path))
-            return pz_warn("skipping: %s exists", path);
+        if (!force && !confirm_overwrite(path)) {
+            pz_error("skipping: %s exists", path); /* gzip says this even with -q */
+            return 2;
+        }
         unlink(path);
     }
     *partial = path; /* before the file exists, as a signal can arrive at any time */
@@ -218,6 +220,9 @@ static void print_totals(const char *path, const pz_settings *settings, const pz
         printf("%s\n", header->comment);
 }
 
+static pz_totals listed;
+static uint64_t last_overhead; /* of the header and trailer */
+
 /* Print one line of a listing, in the format of gzip. size is that of the compressed file. */
 static void list_like_gzip(const char *path, const pz_settings *settings, const pz_header *header, uint64_t size,
                            time_t mtime, const pz_totals *totals) {
@@ -240,6 +245,18 @@ static void list_like_gzip(const char *path, const pz_settings *settings, const 
     }
     printf("%19" PRIu64 " %19" PRIu64 " %5.1f%% %s\n", size, totals->out, percent_saved(totals), name);
     free(name);
+    listed.in += size;
+    listed.out += totals->out;
+    last_overhead = size - totals->in;
+}
+
+void pz_list_totals(void) {
+    if (listed.out == 0 || pz_verbosity == 0)
+        return;
+    /* gzip also subtracts only the last one, unless that file has several members */
+    pz_totals data = {.in = listed.in - last_overhead, .out = listed.out};
+    printf("%*s%19" PRIu64 " %19" PRIu64 " %5.1f%% (totals)\n", pz_verbosity > 1 ? 28 : 0, "", listed.in, listed.out,
+           percent_saved(&data));
 }
 
 /* Print what -v adds in gzip after a file is done */
@@ -390,7 +407,9 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
         status = header.format == PZ_LZW
                      ? pz_unlzw(&src, fout, &totals)
                      : pz_inflate(&src, fout, settings->deflate.threads, pass_through, &totals);
-        if (pz_like_gzip && status == 0 && src.trailing) {
+        if (pz_like_gzip && status == 0 && src.trailing == PZ_BYTE)
+            status = pz_error("corrupt: one more byte after the end");
+        else if (status == 0 && src.trailing && (pz_verbosity > 1 || (pz_like_gzip && src.trailing != PZ_ZEROS))) {
             (void)pz_warn("warning: trailing junk was ignored");
             status = 1;
         }
@@ -413,6 +432,11 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
             (opts.bgzf ? pz_write_gzi : pz_write_index)(findex, &index);
             if (ferror(findex) || fflush(findex) != 0)
                 status = pz_error("write error: %s", strerror(errno));
+        }
+        if (pz_like_gzip && status == 0 && S_ISREG(info->st_mode) && (settings->store & PZ_TIME) &&
+            opts.header.mtime == 0 && opts.header.format == PZ_GZIP && !opts.bgzf) {
+            (void)pz_warn("warning: gzip cannot store the modification time");
+            status = 1;
         }
     }
     if (fout != NULL)
