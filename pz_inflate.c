@@ -1024,7 +1024,7 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
     free(out_buf);
 
     uint32_t magic = src->avail >= 2 ? pz_get_le(src->next, 2) : 0;
-    if (status == 0 && (magic == 0x8b1f || magic == 0x9d1f ||
+    if (status == 0 && (magic == 0x8b1f || magic == 0x9d1f || (magic == 0x1e1f && !pass_through) || /* pack */
                         (src->avail >= 4 && pz_get_le(src->next, 4) == PZ_ZIP_LOCAL)))
         /* gzip fails here too, but pigz ignores the rest and removes the file */
         status = pz_error("corrupt: damaged or unsupported header");

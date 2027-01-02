@@ -60,7 +60,7 @@ pingz -dc folder.tar.gz | tar xf -
 | `-R`, `--rsyncable` | The content decides where blocks end, so a small change usually affects one or two blocks. `-b` is the largest size, and about two thirds of it the average; at 32, blocks stay fixed. Files are about 1.3% larger than without `-R`, or no larger with `--dependent`, and compression is about as fast. `pigz` marks smaller pieces, which takes more time |
 | `-p` | Also applies to `-d`. Defaults to the available CPUs, taking CPU affinity (for example, from `taskset` or Slurm) and visible cgroup v2 CPU quotas into account on Linux |
 | `-Kc`, `-zc` | Only one file, as no program could read all of the output |
-| `-d` | Keeps a gzip file followed by `.Z` data or a damaged member, a BGZF, MiGz, mgzip or Python pgzip file followed by anything else than gzip data or zeros, a zlib file followed by any data, and a zip entry followed by unexpected data. `pigz` ignores what follows and removes the file |
+| `-d` | Keeps a gzip file followed by `.Z` or `pack` data, a stored zip entry or a damaged member, a BGZF, MiGz, mgzip or Python pgzip file followed by anything else than gzip data or zeros, a zlib file followed by any data, and a zip entry followed by unexpected data. `pigz` ignores what follows and removes the file |
 | `-ltv` | Shows no zip comments, and one total for a file with several gzip members |
 | `-11` | Same as `-9`, as there is no zopfli. `-F`, `-I`, `-J` and `-O` have no effect |
 
@@ -83,7 +83,7 @@ image = indexed_gzip.IndexedGzipFile("scan.nii.gz", index_file="scan.nii.gzidx")
 | Exit status | 1 after an error or a warning, 64 for wrong options | 1 after an error or for wrong options, 2 after a warning |
 | Long options | In full, as in `--suffix .x` | Also `--suffix=.x`, and shortened, as in `--decomp` |
 | Options from the environment | Any, in `GZIP` and `PIGZ` | Only `-1` to `-9`, `--fast`, `--best`, `--rsyncable` and `--synchronous`, in `GZIP` |
-| Data after the end that is not gzip | Ignored, or a warning with `-v` | A warning, or an error if it is a single byte. In both, an error in BGZF, MiGz, mgzip and Python pgzip files |
+| Data after the end that is not gzip | Ignored, or a warning with `-v` | A warning, or an error if it is a single byte. In both, an error in BGZF, MiGz, mgzip and Python pgzip files, and if it is `.Z` or `pack` data or a stored zip entry. A deflated zip entry is decompressed too |
 | `-q` | Hides all messages | Hides warnings, except that the output exists |
 | `-19`, `-11` | Refused, and the same as `-9` | The last digit counts: `-9` and `-1` |
 | `-a`, `--ascii` | Refused | Ignored, with a warning |
