@@ -284,12 +284,12 @@ static int read_trailer(pz_source *src, const pz_header *header, pz_totals *tota
         memmove(tail, tail + keep, 8 - keep);
         memcpy(tail + 8 - keep, src->next + src->avail - keep, keep);
         src->avail = 0;
-        if (feof(src->file))
+        if (feof(src->in.file))
             break;
-        if (fseeko(src->file, -8, SEEK_END) == 0) {
-            if (fread(tail, 1, 8, src->file) != 8)
+        if (fseeko(src->in.file, -8, SEEK_END) == 0) {
+            if (fread(tail, 1, 8, src->in.file) != 8)
                 return pz_error("read error");
-            src->total = (uint64_t)ftello(src->file);
+            src->total = (uint64_t)ftello(src->in.file);
             break;
         }
         if (pz_fill(src, 1))
@@ -356,7 +356,7 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
     int status = 0;
 
     if (settings->decompress || settings->list) {
-        src.file = fin;
+        src.in.file = fin;
         src.buf = src.next = malloc(src.size = PZ_BUF_SIZE);
         if (src.buf == NULL)
             return pz_error("out of memory");
@@ -427,9 +427,9 @@ static int process_stream(FILE *fin, const char *path, const struct stat *info, 
         }
         opts.totals = &totals;
         if (status == 0)
-            status = pz_deflate(fin, fout, &opts);
+            status = pz_deflate((pz_stream){.file = fin}, (pz_stream){.file = fout}, &opts);
         if (status == 0 && findex != NULL) {
-            (opts.bgzf ? pz_write_gzi : pz_write_index)(findex, &index);
+            (opts.bgzf ? pz_write_gzi : pz_write_index)((pz_stream){.file = findex}, &index);
             if (ferror(findex) || fflush(findex) != 0)
                 status = pz_error("write error: %s", strerror(errno));
         }

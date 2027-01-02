@@ -110,7 +110,7 @@ foreach(program ${targets})
 endforeach()
 target_compile_definitions(gingz PRIVATE PINGZ_LIKE_GZIP)
 if(PINGZ_LIBRARY)
-    add_library(libpingz ${PINGZ_LIBRARY} pz_library.c pz_bgzf.c pz_deflate.c pz_format.c pz_inflate.c pz_ring.c)
+    add_library(libpingz ${PINGZ_LIBRARY} pz_library.c pz_stream.c pz_bgzf.c pz_deflate.c pz_format.c pz_inflate.c pz_ring.c)
     set_target_properties(libpingz PROPERTIES OUTPUT_NAME pingz PREFIX lib PUBLIC_HEADER pingz.h
         C_VISIBILITY_PRESET hidden WINDOWS_EXPORT_ALL_SYMBOLS ON)
     target_include_directories(libpingz INTERFACE ${CMAKE_CURRENT_SOURCE_DIR})

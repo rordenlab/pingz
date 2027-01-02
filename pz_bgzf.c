@@ -81,9 +81,9 @@ size_t pz_deflate_bgzf(zng_stream *strm, const uint8_t *in, size_t len, uint8_t 
     return size;
 }
 
-void pz_write_bgzf_end(FILE *fout) {
+void pz_write_bgzf_end(pz_stream out) {
     static const uint8_t end[28] = {0x1f, 0x8b, 8, 4, 0, 0, 0, 0, 0, 0xff, 6, 0, 'B', 'C', 2, 0, 27, 0, 3};
-    fwrite(end, 1, sizeof(end), fout);
+    pz_write(out, end, sizeof(end));
 }
 
 /* ===========================================================================
@@ -152,7 +152,7 @@ static int read_members(void *arg, uint64_t number) {
         src->next += size;
         src->avail -= size;
     }
-    return ferror(src->file) ? -1 : job->in_len != 0;
+    return pz_has_failed(src->in) ? -1 : job->in_len != 0;
 }
 
 /* The stored sizes are not used here. If a wrong one skipped members, they are in the same job, and only
@@ -227,7 +227,7 @@ static int write_members(void *arg, uint64_t number) {
 
 int pz_inflate_sized(pz_source *src, FILE *fout, int32_t threads, pz_totals *totals) {
     pz_bgzf state = {.src = src, .fout = fout, .totals = totals};
-    pz_tasks tasks = {&state.ring, &state, src->file, read_members, inflate_thread, write_members};
+    pz_tasks tasks = {&state.ring, &state, src->in.file, read_members, inflate_thread, write_members};
     uint64_t num_jobs = 2 * (uint64_t)threads;
 
     state.jobs = calloc((size_t)num_jobs, sizeof(*state.jobs));
@@ -235,7 +235,7 @@ int pz_inflate_sized(pz_source *src, FILE *fout, int32_t threads, pz_totals *tot
     for (uint64_t i = 0; state.jobs != NULL && i < num_jobs; i++)
         free(state.jobs[i].in);
     free(state.jobs);
-    if (status != 0 && !state.damaged && src->output != NULL) /* any other failure sets too_small */
-        src->output->no_memory = !ferror(src->file);
+    if (status != 0 && !state.damaged && src->output != NULL)
+        src->output->no_memory = !pz_has_failed(src->in) && !src->output->failed;
     return status;
 }

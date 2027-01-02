@@ -130,9 +130,7 @@ static int no_memory(const pz_source *src) {
     return pz_error("out of memory");
 }
 
-/* Enlarge a buffer to at least need bytes, and at most max_size if that is enough. Returns 0, or -1 if out of
- * memory. */
-static int grow(uint8_t **buf, size_t *size, size_t need, size_t max_size) {
+int pz_grow(uint8_t **buf, size_t *size, size_t need, size_t max_size) {
     if (need <= *size)
         return 0;
     size_t new_size = *size > max_size / 2 ? max_size : 2 * *size;
@@ -292,11 +290,11 @@ static int read_segment(pz_inflater *inflater, pz_segment *segment) {
         size_t len = file->avail;
         if (marker_end != NULL)
             len = (size_t)(marker_end - file->next);
-        else if (!feof(file->file))
+        else if (!pz_at_end(file->in))
             len -= PZ_MARKER_SIZE - 1; /* may be the start of a marker */
         if (len == 0) /* the end of the file; segment->in may be NULL */
             return 0;
-        if (grow(&segment->in, &segment->in_size, segment->in_len + len, SIZE_MAX))
+        if (pz_grow(&segment->in, &segment->in_size, segment->in_len + len, SIZE_MAX))
             return no_memory(file);
         memcpy(segment->in + segment->in_len, file->next, len);
         segment->in_len += len;
@@ -317,7 +315,7 @@ static int read_chunk(pz_inflater *inflater, uint64_t number) {
     const pz_segment *last = get_segment(inflater, number + inflater->ring.size);
     size_t len = last->overlap;
 
-    if (grow(&segment->in, &segment->in_size, CHUNK_SIZE + OVERLAP + PADDING, SIZE_MAX))
+    if (pz_grow(&segment->in, &segment->in_size, CHUNK_SIZE + OVERLAP + PADDING, SIZE_MAX))
         return no_memory(file);
     if (len)
         memcpy(segment->in, last->in + last->in_len, len);
@@ -705,7 +703,7 @@ static void consider_threads(pz_source *src, uint32_t block_size, int32_t thread
     if (threads == 1 || src->inflater != NULL || src->no_marker)
         return;
     int search = !block_size && pz_find_marker(src->next, src->avail) == NULL;
-    int little_left = feof(src->file) && src->avail <= PZ_BUF_SIZE; /* the buffer can be larger */
+    int little_left = pz_at_end(src->in) && src->avail <= PZ_BUF_SIZE; /* the buffer can be larger */
     if (search && (threads < MIN_THREADS_SEARCH || !at_start || little_left))
         src->no_marker = 1; /* searching again for each small member would be slow */
     else
@@ -793,7 +791,7 @@ int pz_fill(pz_source *src, size_t need) {
         }
         return 0;
     }
-    if (feof(src->file)) /* reading a terminal again would wait for more input */
+    if (pz_at_end(src->in)) /* reading a terminal again would wait for more input */
         return 0;
     if (need > src->size / 2) {
         uint8_t *larger = realloc(src->buf, 2 * need);
@@ -803,10 +801,10 @@ int pz_fill(pz_source *src, size_t need) {
         src->size = 2 * need;
     }
     src->no_marker = 0;
-    size_t have = fread(src->buf + src->avail, 1, src->size - src->avail, src->file);
+    size_t have = pz_read(src->in, src->buf + src->avail, src->size - src->avail);
     src->avail += have;
     src->total += have;
-    return ferror(src->file) ? pz_error("read error") : 0;
+    return pz_has_failed(src->in) ? pz_error("read error") : 0;
 }
 
 static int copy(pz_source *src, FILE *fout) {
@@ -826,18 +824,8 @@ static int copy(pz_source *src, FILE *fout) {
 
 int pz_write_output(const pz_source *src, pz_totals *totals, FILE *fout, const uint8_t *data, size_t len,
                     uint32_t check) {
-    pz_buffer *output = src->output;
-
-    if (output != NULL) {
-        if (len > output->max_size - output->len) {
-            output->too_small = 1;
-            return -1;
-        }
-        if (grow(&output->data, &output->size, output->len + len, output->max_size))
-            return no_memory(src);
-        memcpy(output->data + output->len, data, len);
-        output->len += len;
-    }
+    if (src->output != NULL && src->output->write(src->output, data, len) != len)
+        return -1;
     if (fout != NULL && fwrite(data, 1, len, fout) != len)
         return pz_error("write error");
     totals->check = pz_checksum_combine(src->format, totals->check, check, len);
@@ -1040,7 +1028,7 @@ int pz_inflate(pz_source *src, FILE *fout, int32_t threads, int pass_through, pz
         /* These files usually have so many headers that this is more likely a damaged one. pigz ignores the rest. */
         status = pz_error("corrupt: damaged header, or other data after the last member");
     if (status < 0 && src->inflater != NULL && !pz_ring_is_finished(&src->inflater->ring))
-        pz_exit_if_stdin(src->file);
+        pz_exit_if_stdin(src->in.file);
     /* Before stop_threads, which can free it */
     if (pz_has_data(src->next, src->avail))
         src->trailing = left == 1 ? PZ_BYTE : PZ_JUNK;

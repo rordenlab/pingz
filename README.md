@@ -11,7 +11,7 @@
 - **Files from [MiGz][migz], [mgzip][mgzip] and [pgzip for Python][pgzip-python].** These store the compressed size of each block, so 2 threads are enough to decompress them in parallel. From the first block over 4 MiB, files are decompressed like ordinary gzip files. This includes most from `mgzip` and `pgzip`, as their default is 100 MB.
 - **Brain images.** In [NIfTI][nifti] images over 1 MiB, blocks start at volumes or slices, so a reader with an index decompresses little more than the volume it needs.
 - **Like `pigz` or like `gzip`.** A second program, [`gingz`](#gingz), does the same with the options and defaults of `gzip`.
-- **Program and library.** `pingz` is a command-line program, and also a [library](#library) for C and C++ that other projects can embed. It reads any part of a file, or compresses data from memory, without starting another program.
+- **Program and library.** `pingz` is a command-line program, and also a [library](#library) for C and C++ that other projects can embed. It reads any part of a file, and compresses or decompresses memory and streams, without starting another program.
 
 ## Compiling
 
@@ -125,9 +125,30 @@ if (pingz_read_file("any.gz", &data, &length, max_length, 0) == PINGZ_OK) {
 }
 ```
 
-`pingz_read_at` returns the number of bytes read, or a negative error. In BGZF files, and files from `pingz` with independent blocks, it only decompresses the blocks it needs. The first read beyond the header finds these blocks with the index from `--index`, or else by reading the compressed file once. Files made with `-R` need the index for this. BGZF files need no index, as each block stores its size. All other files are decompressed from the start with one thread, so later volumes take longer; `pingz_read_file` can use several. Reading blocks does not verify the checksum of the file; `pingz_read_file` does.
+`pingz_read_at` returns the number of bytes read, or a negative error. In files from `pingz` with independent blocks, and BGZF, MiGz, `mgzip` and Python `pgzip` files with blocks up to 4 MiB, it only decompresses the blocks it needs. The first read beyond the header finds these blocks with the index from `--index`, or else by reading the compressed file once. Files made with `-R` need the index for this. BGZF, MiGz, `mgzip` and `pgzip` files need no index, as each block stores its size. All other files are decompressed with one thread, from the start the first time. Later reads continue from a point at most about 4 MiB before the data, or more in very large files; `pingz_read_file` can use several threads. `pingz_read_at` can miss damage, as it does not always verify checksums; `pingz_read_file` and `pingz_reader` do.
 
-`pingz_write` compresses a header and an image from memory to a file. It cannot write BGZF. See [pingz.h](pingz.h).
+`pingz_write_file` compresses a header and an image from memory to a file. It cannot write BGZF.
+
+For pipes, network connections, or data that does not fit in memory, `pingz_reader` and `pingz_writer` get and pass on compressed data with a function of yours:
+
+```c
+int64_t read_file(void *context, void *buf, size_t len) {
+    FILE *file = (FILE *)context;
+    size_t count = fread(buf, 1, len, file);
+    return ferror(file) ? -1 : (int64_t)count;
+}
+
+pingz_reader *reader;
+int64_t count = pingz_reader_open(&reader, read_file, stdin, 0);
+if (count == PINGZ_OK) {
+    while ((count = pingz_reader_read(reader, buf, sizeof(buf))) > 0)
+        use(buf, count);
+    pingz_reader_close(reader);
+}
+/* count is 0 if everything was right, including the checksum */
+```
+
+`pingz_writer_write` takes data of any length, and `pingz_writer_finish` writes the rest. Then call `pingz_writer_close`, also after an error. Your function is only called by the thread that uses the stream, so it can also be in R or Python. See [pingz.h](pingz.h).
 
 ## WebAssembly
 

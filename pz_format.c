@@ -43,9 +43,28 @@
 #define ZIP_NO_DATE (1 << 21 | 1 << 16) /* 1 January 1980, the first valid date */
 #define ZIP_VERSION 45          /* 4.5, the first with 64-bit lengths */
 
-void pz_put_le(FILE *fout, uint64_t value, int bytes) {
-    for (; bytes > 0; bytes--, value >>= 8)
-        fputc((int)(value & 0xff), fout);
+size_t pz_read(pz_stream in, void *buf, size_t len) {
+    return in.file != NULL ? fread(buf, 1, len, in.file) : in.callbacks->read(in.callbacks, buf, len);
+}
+
+int pz_at_end(pz_stream in) {
+    return in.file != NULL ? feof(in.file) : in.callbacks->end;
+}
+
+int pz_has_failed(pz_stream stream) {
+    return stream.file != NULL ? ferror(stream.file) : stream.callbacks->failed;
+}
+
+size_t pz_write(pz_stream out, const void *data, size_t len) {
+    return out.file != NULL ? fwrite(data, 1, len, out.file) : out.callbacks->write(out.callbacks, data, len);
+}
+
+void pz_put_le(pz_stream out, uint64_t value, int bytes) {
+    uint8_t buf[8];
+
+    for (int i = 0; i < bytes; i++, value >>= 8)
+        buf[i] = (uint8_t)value;
+    pz_write(out, buf, (size_t)bytes);
 }
 
 uint32_t pz_get_le(const uint8_t *src, int bytes) {
@@ -103,7 +122,7 @@ static int is_utf8(const char *text) {
 }
 
 /* Write the local header, or the one in the central directory, and return its length */
-static size_t write_zip_entry(FILE *fout, const pz_header *header, const pz_totals *totals, int central) {
+static size_t write_zip_entry(pz_stream out, const pz_header *header, const pz_totals *totals, int central) {
     size_t name_size = strlen(header->name);
     size_t comment_size = central && header->comment ? strlen(header->comment) : 0;
     /* The lengths are not known yet when the local header is written */
@@ -112,73 +131,73 @@ static size_t write_zip_entry(FILE *fout, const pz_header *header, const pz_tota
     /* Some programs reject the whole file if this is wrong */
     int utf8 = is_utf8(header->name) && (header->comment == NULL || is_utf8(header->comment));
 
-    pz_put_le(fout, central ? PZ_ZIP_CENTRAL : PZ_ZIP_LOCAL, 4);
+    pz_put_le(out, central ? PZ_ZIP_CENTRAL : PZ_ZIP_LOCAL, 4);
     if (central)
-        pz_put_le(fout, 0xff00 | ZIP_VERSION, 2); /* made by a system without file attributes */
-    pz_put_le(fout, ZIP_VERSION, 2);
-    pz_put_le(fout, ZIP_DESCRIPTOR | (utf8 ? ZIP_UTF8 : 0), 2);
-    pz_put_le(fout, Z_DEFLATED, 2);
-    pz_put_le(fout, to_dos_time(header->mtime), 4);
-    pz_put_le(fout, totals->check, 4);
-    pz_put_le(fout, zip64 ? UINT32_MAX : totals->in, 4);
-    pz_put_le(fout, zip64 ? UINT32_MAX : totals->out, 4);
-    pz_put_le(fout, name_size, 2);
-    pz_put_le(fout, extra_size, 2);
+        pz_put_le(out, 0xff00 | ZIP_VERSION, 2); /* made by a system without file attributes */
+    pz_put_le(out, ZIP_VERSION, 2);
+    pz_put_le(out, ZIP_DESCRIPTOR | (utf8 ? ZIP_UTF8 : 0), 2);
+    pz_put_le(out, Z_DEFLATED, 2);
+    pz_put_le(out, to_dos_time(header->mtime), 4);
+    pz_put_le(out, totals->check, 4);
+    pz_put_le(out, zip64 ? UINT32_MAX : totals->in, 4);
+    pz_put_le(out, zip64 ? UINT32_MAX : totals->out, 4);
+    pz_put_le(out, name_size, 2);
+    pz_put_le(out, extra_size, 2);
     if (central) {
-        pz_put_le(fout, comment_size, 2);
-        pz_put_le(fout, 0, 8); /* disk number and attributes */
-        pz_put_le(fout, 0, 4); /* offset of the local header */
+        pz_put_le(out, comment_size, 2);
+        pz_put_le(out, 0, 8); /* disk number and attributes */
+        pz_put_le(out, 0, 4); /* offset of the local header */
     }
-    fwrite(header->name, 1, name_size, fout);
+    pz_write(out, header->name, name_size);
     if (zip64) {
-        pz_put_le(fout, ZIP64_ID, 2);
-        pz_put_le(fout, 16, 2);
-        pz_put_le(fout, totals->out, 8);
-        pz_put_le(fout, totals->in, 8);
+        pz_put_le(out, ZIP64_ID, 2);
+        pz_put_le(out, 16, 2);
+        pz_put_le(out, totals->out, 8);
+        pz_put_le(out, totals->in, 8);
     }
     if (header->mtime) {
-        pz_put_le(fout, ZIP_TIME_ID, 2);
-        pz_put_le(fout, 5, 2);
-        fputc(1, fout); /* only the modification time */
-        pz_put_le(fout, header->mtime, 4);
+        pz_put_le(out, ZIP_TIME_ID, 2);
+        pz_put_le(out, 5, 2);
+        pz_put_le(out, 1, 1); /* only the modification time */
+        pz_put_le(out, header->mtime, 4);
     }
     if (comment_size)
-        fwrite(header->comment, 1, comment_size, fout);
+        pz_write(out, header->comment, comment_size);
     return (central ? 46 : ZIP_LOCAL_SIZE) + name_size + extra_size + comment_size;
 }
 
-static void write_zip_trailer(FILE *fout, const pz_header *header, size_t header_size, const pz_totals *totals) {
+static void write_zip_trailer(pz_stream out, const pz_header *header, size_t header_size, const pz_totals *totals) {
     uint64_t central = header_size + totals->in + 24; /* offset of the central directory */
 
-    pz_put_le(fout, PZ_ZIP_DESCRIPTOR, 4);
-    pz_put_le(fout, totals->check, 4);
-    pz_put_le(fout, totals->in, 8);
-    pz_put_le(fout, totals->out, 8);
+    pz_put_le(out, PZ_ZIP_DESCRIPTOR, 4);
+    pz_put_le(out, totals->check, 4);
+    pz_put_le(out, totals->in, 8);
+    pz_put_le(out, totals->out, 8);
 
-    uint64_t central_size = write_zip_entry(fout, header, totals, 1);
+    uint64_t central_size = write_zip_entry(out, header, totals, 1);
     int large = central >= UINT32_MAX;
     if (large) {
-        pz_put_le(fout, 0x06064b50, 4); /* 64-bit end of central directory */
-        pz_put_le(fout, 44, 8);
-        pz_put_le(fout, ZIP_VERSION, 2);
-        pz_put_le(fout, ZIP_VERSION, 2);
-        pz_put_le(fout, 0, 8); /* disk numbers */
-        pz_put_le(fout, 1, 8); /* entries on this disk, and in total */
-        pz_put_le(fout, 1, 8);
-        pz_put_le(fout, central_size, 8);
-        pz_put_le(fout, central, 8);
-        pz_put_le(fout, 0x07064b50, 4); /* its locator */
-        pz_put_le(fout, 0, 4);
-        pz_put_le(fout, central + central_size, 8);
-        pz_put_le(fout, 1, 4);
+        pz_put_le(out, 0x06064b50, 4); /* 64-bit end of central directory */
+        pz_put_le(out, 44, 8);
+        pz_put_le(out, ZIP_VERSION, 2);
+        pz_put_le(out, ZIP_VERSION, 2);
+        pz_put_le(out, 0, 8); /* disk numbers */
+        pz_put_le(out, 1, 8); /* entries on this disk, and in total */
+        pz_put_le(out, 1, 8);
+        pz_put_le(out, central_size, 8);
+        pz_put_le(out, central, 8);
+        pz_put_le(out, 0x07064b50, 4); /* its locator */
+        pz_put_le(out, 0, 4);
+        pz_put_le(out, central + central_size, 8);
+        pz_put_le(out, 1, 4);
     }
-    pz_put_le(fout, 0x06054b50, 4); /* end of central directory */
-    pz_put_le(fout, 0, 4);
-    pz_put_le(fout, large ? UINT16_MAX : 1, 2);
-    pz_put_le(fout, large ? UINT16_MAX : 1, 2);
-    pz_put_le(fout, large ? UINT32_MAX : central_size, 4);
-    pz_put_le(fout, large ? UINT32_MAX : central, 4);
-    pz_put_le(fout, 0, 2);
+    pz_put_le(out, 0x06054b50, 4); /* end of central directory */
+    pz_put_le(out, 0, 4);
+    pz_put_le(out, large ? UINT16_MAX : 1, 2);
+    pz_put_le(out, large ? UINT16_MAX : 1, 2);
+    pz_put_le(out, large ? UINT32_MAX : central_size, 4);
+    pz_put_le(out, large ? UINT32_MAX : central, 4);
+    pz_put_le(out, 0, 2);
 }
 
 static void read_extra(const uint8_t *next, const uint8_t *end, pz_header *header, uint32_t *data_size) {
@@ -257,46 +276,46 @@ uint32_t pz_get_check(pz_format format, const uint8_t *src) {
     return format == PZ_ZLIB ? swap(check) : check;
 }
 
-size_t pz_write_header(FILE *fout, const pz_header *header, int32_t level) {
+size_t pz_write_header(pz_stream out, const pz_header *header, int32_t level) {
     if (header->format == PZ_ZIP)
-        return write_zip_entry(fout, header, &(pz_totals){0}, 0);
+        return write_zip_entry(out, header, &(pz_totals){0}, 0);
     if (header->format == PZ_ZLIB) {
         /* The second byte has the level and check bits */
-        pz_put_le(fout, level < 2 ? 0x0178 : level < 6 ? 0x5e78 : level == 6 ? 0x9c78 : 0xda78, 2);
+        pz_put_le(out, level < 2 ? 0x0178 : level < 6 ? 0x5e78 : level == 6 ? 0x9c78 : 0xda78, 2);
         return 2;
     }
     size_t name_size = header->name ? strlen(header->name) + 1 : 0;
     size_t comment_size = header->comment ? strlen(header->comment) + 1 : 0;
 
-    pz_put_le(fout, 0x088b1f, 3); /* magic number and deflate */
-    fputc((header->block_size ? FLAG_EXTRA : 0) | (header->name ? FLAG_NAME : 0) |
-          (header->comment ? FLAG_COMMENT : 0), fout);
-    pz_put_le(fout, header->mtime, 4);
-    fputc(level == 9 ? 2 : level == 1 ? 4 : 0, fout);
-    fputc(3, fout); /* Unix */
+    pz_put_le(out, 0x088b1f, 3); /* magic number and deflate */
+    pz_put_le(out, (header->block_size ? FLAG_EXTRA : 0) | (header->name ? FLAG_NAME : 0) |
+              (header->comment ? FLAG_COMMENT : 0), 1);
+    pz_put_le(out, header->mtime, 4);
+    pz_put_le(out, level == 9 ? 2 : level == 1 ? 4 : 0, 1);
+    pz_put_le(out, 3, 1); /* Unix */
     if (header->block_size) {
-        pz_put_le(fout, 13, 2);
-        fputs("PZ", fout);
-        pz_put_le(fout, 9, 2);
-        fputc(1, fout);
-        pz_put_le(fout, header->first_block, 4);
-        pz_put_le(fout, header->block_size, 4);
+        pz_put_le(out, 13, 2);
+        pz_write(out, "PZ", 2);
+        pz_put_le(out, 9, 2);
+        pz_put_le(out, 1, 1);
+        pz_put_le(out, header->first_block, 4);
+        pz_put_le(out, header->block_size, 4);
     }
     if (header->name)
-        fwrite(header->name, 1, name_size, fout);
+        pz_write(out, header->name, name_size);
     if (header->comment)
-        fwrite(header->comment, 1, comment_size, fout);
+        pz_write(out, header->comment, comment_size);
     return 10 + (header->block_size ? 15 : 0) + name_size + comment_size;
 }
 
-void pz_write_trailer(FILE *fout, const pz_header *header, size_t header_size, const pz_totals *totals) {
+void pz_write_trailer(pz_stream out, const pz_header *header, size_t header_size, const pz_totals *totals) {
     if (header->format == PZ_ZIP)
-        write_zip_trailer(fout, header, header_size, totals);
+        write_zip_trailer(out, header, header_size, totals);
     else if (header->format == PZ_ZLIB)
-        pz_put_le(fout, swap(totals->check), 4);
+        pz_put_le(out, swap(totals->check), 4);
     else {
-        pz_put_le(fout, totals->check, 4);
-        pz_put_le(fout, totals->out, 4);
+        pz_put_le(out, totals->check, 4);
+        pz_put_le(out, totals->out, 4);
     }
 }
 
@@ -359,26 +378,26 @@ int pz_add_to_index(pz_index *index, uint64_t compressed, uint64_t original) {
     return 0;
 }
 
-void pz_write_index(FILE *fout, const pz_index *index) {
-    fputs("GZIDX", fout);
-    pz_put_le(fout, 1, 1); /* version */
-    pz_put_le(fout, 0, 1); /* flags */
-    pz_put_le(fout, index->compressed_size, 8);
-    pz_put_le(fout, index->original_size, 8);
-    pz_put_le(fout, index->block_size, 4);
-    pz_put_le(fout, PZ_WINDOW_SIZE, 4);
-    pz_put_le(fout, index->num_blocks, 4);
+void pz_write_index(pz_stream out, const pz_index *index) {
+    pz_write(out, "GZIDX", 5);
+    pz_put_le(out, 1, 1); /* version */
+    pz_put_le(out, 0, 1); /* flags */
+    pz_put_le(out, index->compressed_size, 8);
+    pz_put_le(out, index->original_size, 8);
+    pz_put_le(out, index->block_size, 4);
+    pz_put_le(out, PZ_WINDOW_SIZE, 4);
+    pz_put_le(out, index->num_blocks, 4);
     for (size_t i = 0; i < index->num_blocks; i++) {
-        pz_put_le(fout, index->offsets[2 * i], 8);
-        pz_put_le(fout, index->offsets[2 * i + 1], 8);
-        pz_put_le(fout, 0, 2); /* starts at bit 0, and has no window as it needs no earlier data */
+        pz_put_le(out, index->offsets[2 * i], 8);
+        pz_put_le(out, index->offsets[2 * i + 1], 8);
+        pz_put_le(out, 0, 2); /* starts at bit 0, and has no window as it needs no earlier data */
     }
 }
 
-void pz_write_gzi(FILE *fout, const pz_index *index) {
-    pz_put_le(fout, index->num_blocks ? index->num_blocks - 1 : 0, 8);
+void pz_write_gzi(pz_stream out, const pz_index *index) {
+    pz_put_le(out, index->num_blocks ? index->num_blocks - 1 : 0, 8);
     for (size_t i = 2; i < 2 * index->num_blocks; i++) /* the first block is implied */
-        pz_put_le(fout, index->offsets[i], 8);
+        pz_put_le(out, index->offsets[i], 8);
 }
 
 /* Return the string at *next and move *next past it, or return NULL if it does not end before end */

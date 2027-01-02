@@ -1,4 +1,4 @@
-/* pingz.h -- read parts of gzip files, and write them, with several threads
+/* pingz.h -- read and write gzip files and streams, or parts of them, with several threads
  * Copyright (C) 2026 pingz contributors
  * For conditions of distribution and use, see copyright notice in LICENSE.md
  */
@@ -20,7 +20,7 @@ extern "C" {
 #endif
 
 #define PINGZ_OK 0
-#define PINGZ_IO_ERROR (-1)     /* if the file could not be opened, see errno */
+#define PINGZ_IO_ERROR (-1)     /* if the file could not be opened, see errno. Also if a callback failed. */
 #define PINGZ_DATA_ERROR (-2)   /* damaged, or not gzip */
 #define PINGZ_MEMORY_ERROR (-3)
 #define PINGZ_SIZE_ERROR (-4)   /* more data than max_len */
@@ -43,22 +43,59 @@ PINGZ_API int pingz_open(pingz_file **file, const char *path, int threads);
 /* Read len bytes of the original data, starting at offset. Returns the number of bytes read, which is only
  * less at the end of the data, or an error. Several threads may call this for the same file.
  *
- * In BGZF files, and files from pingz with independent blocks, this only decompresses the blocks it needs. The
- * first call for data after the first block finds the blocks: in BGZF from the size that each stores, and
- * otherwise with the index that pingz --index wrote to <path>idx, or else by reading the whole compressed file.
- * Files from pingz -R need that index, as their header does not describe the blocks. The checksum is not
- * verified. Each call decompresses again, so read large parts.
+ * In files from pingz with independent blocks, and BGZF, MiGz, mgzip and pgzip files with blocks up to 4 MiB,
+ * this only decompresses the blocks it needs. The first call for data after the first block finds the blocks:
+ * from the size that each stores, or else with the index that pingz --index wrote to <path>idx, or else by
+ * reading the whole compressed file.
+ * Files from pingz -R need that index, as their header does not describe the blocks. Each call decompresses
+ * again, so read large parts.
  *
- * Any other file is decompressed in order by one thread, from the start if offset is before the end of the
- * previous call. */
+ * Any other file is decompressed in order by one thread. That keeps a point to continue from about every 4 MiB,
+ * which takes up to 32 MiB of memory, so only the first read of a part of the file is slow.
+ *
+ * This does not reliably find damage, as checksums are not always verified. A wrong size of a block can even move
+ * the data after it. To be sure, use pingz_read_file or pingz_reader. */
 PINGZ_API int64_t pingz_read_at(pingz_file *file, void *buf, size_t len, uint64_t offset);
 PINGZ_API void pingz_close(pingz_file *file);
 
 /* Write header, followed by data, to a gzip file, as the command pingz -n would. Replaces an existing file.
  * Blocks in NIfTI images hold whole volumes or slices. Cannot write BGZF. The level is 0 to 9. After an
  * error, the file is removed. */
-PINGZ_API int pingz_write(const char *path, const void *header, size_t header_len, const void *data, size_t len,
-                          int level, int threads);
+PINGZ_API int pingz_write_file(const char *path, const void *header, size_t header_len, const void *data,
+                               size_t len, int level, int threads);
+
+/* To read or write a stream, such as a pipe, a network connection or an object of another language.
+ *
+ * These functions are only called while the program is in a function for that stream, by the same thread, even
+ * if other threads compress. They must return, and not use the stream themselves. Only one thread at a time may
+ * use a stream. They return the number of bytes, or a negative number after an error. Reading can return less
+ * than len, and 0 only at the end. Writing can also take less than len, but 0 is an error. */
+typedef int64_t (*pingz_read_fn)(void *context, void *buf, size_t len);
+typedef int64_t (*pingz_write_fn)(void *context, const void *buf, size_t len);
+
+/* Decompress a gzip stream in order. Returns as pingz_open, but reads nothing yet, so the first pingz_reader_read
+ * returns the error if the data is not gzip. threads and memory are as for pingz_read_file. With threads 1, one
+ * other thread works while the program waits. context is passed to read. This reads ahead, also past the end of
+ * the gzip data, so it does not suit a conversation that waits for an answer. */
+typedef struct pingz_reader_s pingz_reader;
+PINGZ_API int pingz_reader_open(pingz_reader **reader, pingz_read_fn read, void *context, int threads);
+/* Returns len, or an error. Less than len, or 0, means that the data ended and all checksums were right, so read
+ * until then. len must not be 0. */
+PINGZ_API int64_t pingz_reader_read(pingz_reader *reader, void *buf, size_t len);
+/* Can be used at any time. Does not call read. */
+PINGZ_API void pingz_reader_close(pingz_reader *reader);
+
+/* Compress to a gzip stream. The result is the same as from pingz_write_file, however the data is divided.
+ * Returns as pingz_open. level and threads are as for pingz_write_file. */
+typedef struct pingz_writer_s pingz_writer;
+PINGZ_API int pingz_writer_open(pingz_writer **writer, pingz_write_fn write, void *context, int level, int threads);
+/* An error can be that of earlier data */
+PINGZ_API int pingz_writer_write(pingz_writer *writer, const void *buf, size_t len);
+/* Write everything that is left. The stream is only complete if this returns PINGZ_OK. Writing more after this is an
+ * error. */
+PINGZ_API int pingz_writer_finish(pingz_writer *writer);
+/* Can be used at any time. Does not call write, so without pingz_writer_finish the stream is incomplete. */
+PINGZ_API void pingz_writer_close(pingz_writer *writer);
 
 #ifdef __cplusplus
 }
